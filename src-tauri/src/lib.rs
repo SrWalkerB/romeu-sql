@@ -73,7 +73,8 @@ pub fn run() {
             proxy::proxy_start,
             proxy::proxy_stop,
             proxy::proxy_list,
-            updates::download_and_install_update
+            updates::download_and_install_update,
+            updates::restart_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -12,7 +12,12 @@ import {
 } from "@/components/ui/dialog";
 import { Separator } from "@/components/ui/separator";
 import appIcon from "@/assets/icon.png";
-import { checkForUpdates, downloadAndInstallUpdate, type UpdateCheckResult } from "@/lib/updates";
+import {
+  checkForUpdates,
+  downloadAndInstallUpdate,
+  restartApp,
+  type UpdateCheckResult,
+} from "@/lib/updates";
 import { useEffect, useState } from "react";
 import { loadSettings, updateSettings } from "@/domain/settings/repository";
 
@@ -25,7 +30,14 @@ const toolButtonClass =
 const windowButtonClass =
   "flex h-full w-11 items-center justify-center text-muted-foreground transition-colors hover:bg-foreground/[0.07] hover:text-foreground";
 
-type UpdateStatus = "idle" | "checking" | "downloading" | "available" | "current" | "error";
+type UpdateStatus =
+  | "idle"
+  | "checking"
+  | "downloading"
+  | "available"
+  | "installed"
+  | "current"
+  | "error";
 
 export function Titlebar({ onOpenSettings }: TitlebarProps) {
   const { theme, setTheme } = useTheme();
@@ -33,6 +45,7 @@ export function Titlebar({ onOpenSettings }: TitlebarProps) {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
 
   const toggleLanguage = () => {
     const nextLang = i18n.language.startsWith('en') ? 'pt' : 'en';
@@ -41,7 +54,12 @@ export function Titlebar({ onOpenSettings }: TitlebarProps) {
 
   const checkUpdates = async ({ silent = false }: { silent?: boolean } = {}) => {
     if (updateStatus === "checking" || updateStatus === "downloading") return;
+    if (updateStatus === "installed") {
+      setUpdateModalOpen(true);
+      return;
+    }
 
+    setInstallError(null);
     setUpdateStatus("checking");
     try {
       const result = await checkForUpdates();
@@ -61,12 +79,18 @@ export function Titlebar({ onOpenSettings }: TitlebarProps) {
 
   const installUpdate = async () => {
     if (!updateResult || updateStatus === "downloading") return;
+    setInstallError(null);
     setUpdateStatus("downloading");
     try {
-      await downloadAndInstallUpdate();
+      const { restartRequired } = await downloadAndInstallUpdate();
+      if (restartRequired) {
+        setUpdateStatus("installed");
+        return;
+      }
       setUpdateStatus("available");
       setUpdateModalOpen(false);
-    } catch {
+    } catch (error) {
+      setInstallError(error instanceof Error ? error.message : String(error));
       setUpdateStatus("error");
     }
   };
@@ -151,6 +175,8 @@ export function Titlebar({ onOpenSettings }: TitlebarProps) {
                 ? t("updates.available", { version: updateResult.latestVersion })
                 : updateStatus === "downloading" && updateResult
                   ? t("updates.downloading", { version: updateResult.latestVersion })
+                : updateStatus === "installed" && updateResult
+                  ? t("updates.installed", { version: updateResult.latestVersion })
                 : updateStatus === "current" && updateResult
                   ? t("updates.current", { version: updateResult.currentVersion })
                   : updateStatus === "error"
@@ -163,7 +189,7 @@ export function Titlebar({ onOpenSettings }: TitlebarProps) {
             ) : (
               <DownloadCloud size={15} strokeWidth={2} />
             )}
-            {updateStatus === "available" && (
+            {(updateStatus === "available" || updateStatus === "installed") && (
               <span className="absolute right-1 top-1 size-2 rounded-full bg-primary ring-2 ring-chrome" />
             )}
             {updateStatus === "error" && (
@@ -219,9 +245,13 @@ export function Titlebar({ onOpenSettings }: TitlebarProps) {
       }}>
         <DialogContent showCloseButton={updateStatus !== "downloading"} className="max-w-md gap-0 p-0">
           <DialogHeader className="border-b border-border/50 px-5 py-4">
-            <DialogTitle>{t("updates.modal_title")}</DialogTitle>
+            <DialogTitle>
+              {t(updateStatus === "installed" ? "updates.installed_title" : "updates.modal_title")}
+            </DialogTitle>
             <DialogDescription>
-              {updateResult
+              {updateStatus === "installed" && updateResult
+                ? t("updates.installed", { version: updateResult.latestVersion })
+                : updateResult
                 ? t("updates.modal_description", {
                     currentVersion: updateResult.currentVersion,
                     latestVersion: updateResult.latestVersion,
@@ -231,8 +261,9 @@ export function Titlebar({ onOpenSettings }: TitlebarProps) {
           </DialogHeader>
 
           {updateStatus === "error" && (
-            <div className="mx-5 mt-4 rounded-md bg-destructive/10 px-3 py-2 text-[12px] text-destructive">
-              {t("updates.install_error")}
+            <div className="mx-5 my-4 rounded-md bg-destructive/10 px-3 py-2 text-[12px] text-destructive">
+              <p>{t("updates.install_error")}</p>
+              {installError && <p className="mt-1 break-words opacity-80">{installError}</p>}
             </div>
           )}
 
@@ -243,14 +274,20 @@ export function Titlebar({ onOpenSettings }: TitlebarProps) {
               disabled={updateStatus === "downloading"}
               onClick={() => setUpdateModalOpen(false)}
             >
-              {t("common.cancel")}
+              {t(updateStatus === "installed" ? "updates.restart_later" : "common.cancel")}
             </Button>
-            <Button type="button" disabled={updateStatus === "downloading"} onClick={() => void installUpdate()}>
+            <Button
+              type="button"
+              disabled={updateStatus === "downloading"}
+              onClick={() => void (updateStatus === "installed" ? restartApp() : installUpdate())}
+            >
               {updateStatus === "downloading" ? (
                 <>
                   <Loader2 size={14} className="mr-2 animate-spin" />
                   {t("updates.installing")}
                 </>
+              ) : updateStatus === "installed" ? (
+                t("updates.restart_now")
               ) : (
                 t("updates.install")
               )}
