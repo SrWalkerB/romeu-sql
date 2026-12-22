@@ -17,6 +17,7 @@ export interface UpdateInstallResult {
   version: string;
   installerPath: string;
   releaseUrl: string;
+  restartRequired: boolean;
 }
 
 export function normalizeVersion(version: string) {
@@ -93,4 +94,9 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
 export async function downloadAndInstallUpdate(): Promise<UpdateInstallResult> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<UpdateInstallResult>("download_and_install_update");
+}
+
+export async function restartApp(): Promise<void> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("restart_app");
 }

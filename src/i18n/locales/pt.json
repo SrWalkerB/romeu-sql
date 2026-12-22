@@ -235,10 +235,14 @@
     "current": "Você está na versão mais recente: {{version}}.",
     "error": "Não foi possível verificar atualizações.",
     "modal_title": "Atualização disponível",
-    "modal_description": "Você está usando a versão {{currentVersion}}. A versão {{latestVersion}} está disponível. Deseja baixar e abrir o instalador agora?",
+    "modal_description": "Você está usando a versão {{currentVersion}}. A versão {{latestVersion}} está disponível. Deseja baixar e instalar agora?",
     "install": "Atualizar agora",
     "installing": "Baixando...",
-    "install_error": "Não foi possível baixar ou abrir o instalador. Tente novamente."
+    "installed_title": "Atualização instalada",
+    "installed": "A versão {{version}} foi instalada. Reinicie o Romeu SQL para começar a usá-la.",
+    "restart_now": "Reiniciar agora",
+    "restart_later": "Depois",
+    "install_error": "Não foi possível baixar ou instalar a atualização."
   },
   "dashboard": {
     "title": "Painel",

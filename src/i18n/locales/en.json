@@ -235,10 +235,14 @@
     "current": "You are on the latest version: {{version}}.",
     "error": "Could not check for updates.",
     "modal_title": "Update available",
-    "modal_description": "You are running version {{currentVersion}}. Version {{latestVersion}} is available. Do you want to download and open the installer now?",
+    "modal_description": "You are running version {{currentVersion}}. Version {{latestVersion}} is available. Do you want to download and install it now?",
     "install": "Update now",
     "installing": "Downloading...",
-    "install_error": "Could not download or open the installer. Try again."
+    "installed_title": "Update installed",
+    "installed": "Version {{version}} is installed. Restart Romeu SQL to start using it.",
+    "restart_now": "Restart now",
+    "restart_later": "Later",
+    "install_error": "Could not download or install the update."
   },
   "dashboard": {
     "title": "Dashboard",
