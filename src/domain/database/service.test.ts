@@ -37,7 +37,7 @@ const connection: Connection = {
 };
 
 describe("database service metadata cache", () => {
-  const mockTables: TableInfo[] = [{ name: "products", type: "table", estimatedRows: null, totalBytes: null }];
+  const mockTables: TableInfo[] = [{ name: "products", type: "table", estimatedRows: null, totalBytes: null, reads: null, writes: null }];
 
   beforeEach(() => {
     vi.mocked(invoke).mockReset();
@@ -65,5 +65,11 @@ describe("database service metadata cache", () => {
     await listTables(connection, { force: true });
 
     expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("turns string rejections from Rust into Error instances", async () => {
+    vi.mocked(invoke).mockRejectedValue("Query timed out after 60000 ms");
+
+    await expect(listTables(connection)).rejects.toEqual(new Error("Query timed out after 60000 ms"));
   });
 });

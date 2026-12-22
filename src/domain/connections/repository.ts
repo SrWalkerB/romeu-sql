@@ -2,7 +2,7 @@ import { LazyStore } from "@tauri-apps/plugin-store";
 import type { Connection, NewConnection, StoredConnection } from "./types";
 import {
   getConnectionPassword,
-  removeConnectionPassword,
+  removeConnectionPassword, removeProxyPassword,
   setConnectionPassword,
 } from "./secretsRepository";
 
@@ -12,7 +12,8 @@ const passwordCache = new Map<string, string | undefined>();
 const passwordPromiseCache = new Map<string, Promise<string | undefined>>();
 
 function withoutPassword(conn: Connection | StoredConnection): StoredConnection {
-  const { password: inlinePassword, ...profile } = conn as Connection & Partial<StoredConnection>;
+  // Older forms also stored the pasted URL, which carries the password.
+  const { password: inlinePassword, connectionUrl: _url, ...profile } = conn as Connection & { connectionUrl?: string };
   const hasInlinePassword = !!inlinePassword;
   const hasStoredPassword = !!profile.hasSavedPassword;
   const hasSavedPassword = profile.savePassword === false
@@ -23,6 +24,15 @@ function withoutPassword(conn: Connection | StoredConnection): StoredConnection 
     ...profile,
     hasSavedPassword,
   };
+}
+
+/**
+ * The mode used to be saved but ignored, and the driver always tried TLS first. Profiles
+ * from then keep that behavior instead of silently dropping to plain text on "disable".
+ */
+function effectiveSslMode({ sslMode, sslModeApplied }: Pick<Connection, "sslMode" | "sslModeApplied">) {
+  if (!sslMode || sslMode === "allow") return "prefer";
+  return sslMode === "disable" && !sslModeApplied ? "prefer" : sslMode;
 }
 
 async function persistProfiles(profiles: StoredConnection[]) {
@@ -48,6 +58,11 @@ export async function listConnections(): Promise<Connection[]> {
         return withoutPassword(conn);
       }
 
+      if ("connectionUrl" in conn) {
+        needsMigration = true;
+        return withoutPassword(conn);
+      }
+
       return raw as StoredConnection;
     })
   );
@@ -58,6 +73,7 @@ export async function listConnections(): Promise<Connection[]> {
 
   return hydrated.map((profile) => ({
     ...profile,
+    sslMode: effectiveSslMode(profile),
     hasSavedPassword: !!profile.hasSavedPassword,
     password: undefined,
   }));
@@ -111,7 +127,7 @@ export function clearPasswordMemoryCache(id?: string) {
 
 export async function addConnection(conn: NewConnection): Promise<Connection> {
   const id = crypto.randomUUID();
-  const newConn: Connection = { ...conn, id };
+  const newConn: Connection = { ...conn, id, sslModeApplied: true };
   const current = await readProfiles();
 
   if (conn.password && conn.savePassword !== false) {
@@ -131,6 +147,7 @@ export async function updateConnection(id: string, updates: Partial<Connection>)
   if (!existing) return;
 
   const updated: Connection = { ...existing, ...updates, id };
+  if (updates.sslMode) updated.sslModeApplied = true;
   const hasPasswordUpdate = Object.prototype.hasOwnProperty.call(updates, "password");
   const nextPassword = typeof updates.password === "string" ? updates.password : undefined;
   const shouldSavePassword = updated.savePassword !== false && !!nextPassword;
@@ -153,6 +170,7 @@ export async function updateConnection(id: string, updates: Partial<Connection>)
 export async function removeConnection(id: string) {
   const current = await readProfiles();
   await persistProfiles(current.filter((conn) => conn.id !== id).map(withoutPassword));
+  await removeProxyPassword(id);
   await removeConnectionPassword(id);
   passwordCache.delete(id);
   passwordPromiseCache.delete(id);
@@ -172,5 +190,8 @@ export function getConnectionString(connection: Connection): string {
 
   const credentials = user || pass ? `${user}:${pass}@` : "";
   const portPart = port ? `:${port}` : "";
-  return `${protocol}://${credentials}${host}${portPart}/${db}`;
+  const mode = connection.type === "postgres" && connection.sslMode && connection.sslMode !== "prefer"
+    ? `?sslmode=${connection.sslMode}`
+    : "";
+  return `${protocol}://${credentials}${host}${portPart}/${db}${mode}`;
 }

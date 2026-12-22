@@ -235,6 +235,8 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         == 0
 }
 
+const WRITE_HINT: &str = "To change data, use execute_sql on a connection with write access.";
+
 struct ScannedSql {
     statement: String,
     lower_code: String,
@@ -340,7 +342,12 @@ fn sql_words(lower_code: &str) -> Vec<&str> {
 /// Checks that `sql` is a single statement whose first keyword is a read statement.
 /// The read-only transaction is the real guard; this rejects obvious misuse early and
 /// blocks statements that end a transaction implicitly (such as MySQL DDL).
-pub(crate) fn validate_read_only_sql(sql: &str, engine: DbEngine) -> Result<String, String> {
+/// `write_hint` tells the caller where data can be changed instead.
+pub(crate) fn validate_read_only_sql(
+    sql: &str,
+    engine: DbEngine,
+    write_hint: &str,
+) -> Result<String, String> {
     let ScannedSql {
         statement,
         lower_code,
@@ -356,7 +363,7 @@ pub(crate) fn validate_read_only_sql(sql: &str, engine: DbEngine) -> Result<Stri
     };
     if !allowed.contains(&first.as_str()) {
         return Err(format!(
-            "run_query only accepts read statements. Statements starting with '{}' are not allowed; use {}. To change data, use execute_sql on a connection with write access.",
+            "Only read statements are accepted here. Statements starting with '{}' are not allowed; use {}. {write_hint}",
             first.to_ascii_uppercase(),
             allowed.iter().map(|word| word.to_ascii_uppercase()).collect::<Vec<_>>().join(", ")
         ));
@@ -712,7 +719,7 @@ impl RomeuMcp {
         let connection = self
             .resolve(&params.connection, params.database.as_deref())
             .await?;
-        let sql = validate_read_only_sql(&params.sql, connection.engine)?;
+        let sql = validate_read_only_sql(&params.sql, connection.engine, WRITE_HINT)?;
         let max_rows = params.max_rows.unwrap_or(usize::MAX);
         self.read_only(&connection, &sql, max_rows).await
     }
@@ -754,7 +761,7 @@ impl RomeuMcp {
         let connection = self
             .resolve(&params.connection, params.database.as_deref())
             .await?;
-        let sql = validate_read_only_sql(&params.sql, connection.engine)?;
+        let sql = validate_read_only_sql(&params.sql, connection.engine, WRITE_HINT)?;
         let already_explain = sql.trim_start().to_ascii_lowercase().starts_with("explain");
         let statement = if already_explain {
             sql
@@ -788,13 +795,22 @@ mod tests {
 
     #[test]
     fn accepts_simple_reads() {
-        assert!(validate_read_only_sql("select * from users;", DbEngine::Postgres).is_ok());
         assert!(
-            validate_read_only_sql("  WITH x AS (SELECT 1) SELECT * FROM x", DbEngine::Mysql)
-                .is_ok()
+            validate_read_only_sql("select * from users;", DbEngine::Postgres, WRITE_HINT).is_ok()
         );
-        assert!(validate_read_only_sql("(select 1)", DbEngine::Sqlite).is_ok());
-        assert!(validate_read_only_sql("-- note\nSELECT ';' AS semi", DbEngine::Postgres).is_ok());
+        assert!(validate_read_only_sql(
+            "  WITH x AS (SELECT 1) SELECT * FROM x",
+            DbEngine::Mysql,
+            WRITE_HINT
+        )
+        .is_ok());
+        assert!(validate_read_only_sql("(select 1)", DbEngine::Sqlite, WRITE_HINT).is_ok());
+        assert!(validate_read_only_sql(
+            "-- note\nSELECT ';' AS semi",
+            DbEngine::Postgres,
+            WRITE_HINT
+        )
+        .is_ok());
     }
 
     #[test]
@@ -823,18 +839,35 @@ mod tests {
 
     #[test]
     fn rejects_writes_and_multiple_statements() {
-        assert!(validate_read_only_sql("delete from users", DbEngine::Postgres).is_err());
-        assert!(validate_read_only_sql("select 1; delete from users", DbEngine::Postgres).is_err());
         assert!(
-            validate_read_only_sql("select 1 /* ; */ ; drop table x", DbEngine::Sqlite).is_err()
+            validate_read_only_sql("delete from users", DbEngine::Postgres, WRITE_HINT).is_err()
         );
-        assert!(validate_read_only_sql("pragma query_only = off", DbEngine::Sqlite).is_err());
+        assert!(validate_read_only_sql(
+            "select 1; delete from users",
+            DbEngine::Postgres,
+            WRITE_HINT
+        )
+        .is_err());
+        assert!(validate_read_only_sql(
+            "select 1 /* ; */ ; drop table x",
+            DbEngine::Sqlite,
+            WRITE_HINT
+        )
+        .is_err());
         assert!(
-            validate_read_only_sql("select * from t into outfile '/tmp/x'", DbEngine::Mysql)
+            validate_read_only_sql("pragma query_only = off", DbEngine::Sqlite, WRITE_HINT)
                 .is_err()
         );
-        assert!(validate_read_only_sql("select 'unterminated", DbEngine::Postgres).is_err());
-        assert!(validate_read_only_sql("", DbEngine::Postgres).is_err());
+        assert!(validate_read_only_sql(
+            "select * from t into outfile '/tmp/x'",
+            DbEngine::Mysql,
+            WRITE_HINT
+        )
+        .is_err());
+        assert!(
+            validate_read_only_sql("select 'unterminated", DbEngine::Postgres, WRITE_HINT).is_err()
+        );
+        assert!(validate_read_only_sql("", DbEngine::Postgres, WRITE_HINT).is_err());
     }
     async fn post(
         client: &reqwest::Client,
@@ -910,6 +943,10 @@ mod tests {
             database: "main".into(),
             username: String::new(),
             password: None,
+            ssl_mode: None,
+            ssl_root_cert: None,
+            production: false,
+            write_confirmed: false,
         };
         let shared = Arc::new(McpShared {
             pools: DbPoolState::new(),

@@ -13,6 +13,7 @@
     "opener:default",
     "store:default",
     "stronghold:default",
+    "dialog:allow-open",
     "dialog:allow-save",
     {
       "identifier": "fs:allow-write-text-file",

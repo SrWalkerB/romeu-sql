@@ -6,10 +6,11 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use sqlx::mysql::{MySqlPoolOptions, MySqlRow};
 use sqlx::postgres::{PgPoolOptions, PgRow};
-use sqlx::sqlite::{SqlitePoolOptions, SqliteRow};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::types::{Json, Uuid};
 use sqlx::{Column, MySqlPool, PgPool, Row, SqlitePool, TypeInfo, ValueRef};
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::async_runtime::RwLock;
@@ -19,6 +20,7 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 #[derive(Clone)]
 pub struct DbPoolState {
     pools: Arc<RwLock<HashMap<String, DatabasePool>>>,
+    sqlite_readers: Arc<RwLock<HashMap<String, SqlitePool>>>,
 }
 
 #[derive(Clone)]
@@ -30,9 +32,33 @@ enum DatabasePool {
 
 impl DbPoolState {
     pub fn new() -> Self {
+        // The build carries two TLS providers, and rustls panics when it must pick one to check
+        // a certificate. An error here only means one was already chosen.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Self {
             pools: Arc::new(RwLock::new(HashMap::new())),
+            sqlite_readers: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// SQLite has no read-only transactions, only a setting that sticks to the connection.
+    /// Reads get connections of their own so the setting never reaches the ones that write.
+    async fn sqlite_reader(&self, connection: &ConnectionInput) -> Result<SqlitePool, String> {
+        let key = connection_string(connection)?;
+        if let Some(pool) = self.sqlite_readers.read().await.get(&key).cloned() {
+            return Ok(pool);
+        }
+
+        let options = SqliteConnectOptions::from_str(&key)
+            .map_err(to_error)?
+            .pragma("query_only", "ON");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(to_error)?;
+        self.sqlite_readers.write().await.insert(key, pool.clone());
+        Ok(pool)
     }
 
     async fn get(&self, connection: &ConnectionInput) -> Result<DatabasePool, String> {
@@ -68,7 +94,7 @@ impl DbPoolState {
                 return Err("SQL Server is not supported by the Rust database backend yet.".into())
             }
         };
-        log_slow("connect", started, &key);
+        log_slow("connect", started, &connection.host);
 
         self.pools.write().await.insert(key, pool.clone());
         Ok(pool)
@@ -108,6 +134,7 @@ impl DbPoolState {
         sql: &str,
         values: &[Value],
     ) -> Result<u64, String> {
+        ensure_write_allowed(connection)?;
         let started = Instant::now();
         match self.get(connection).await? {
             DatabasePool::Postgres(pool) => {
@@ -188,12 +215,9 @@ impl DbPoolState {
                 let _ = tx.rollback().await;
                 rows?
             }
-            DatabasePool::Sqlite(pool) => {
+            DatabasePool::Sqlite(_) => {
+                let pool = self.sqlite_reader(connection).await?;
                 let mut tx = pool.begin().await.map_err(to_error)?;
-                sqlx::query("PRAGMA query_only = ON")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(to_error)?;
                 let rows = collect_limited(
                     sqlx::query(sql).fetch(&mut *tx),
                     max_rows,
@@ -214,6 +238,7 @@ impl DbPoolState {
         connection: &ConnectionInput,
         sql: &str,
     ) -> Result<u64, String> {
+        ensure_write_allowed(connection)?;
         let started = Instant::now();
         let rows = match self.get(connection).await? {
             DatabasePool::Postgres(pool) => {
@@ -262,6 +287,7 @@ impl DbPoolState {
         sql: &str,
         values: &[Value],
     ) -> Result<u64, String> {
+        ensure_write_allowed(connection)?;
         let started = Instant::now();
         let rows = match self.get(connection).await? {
             DatabasePool::Postgres(pool) => {
@@ -308,6 +334,7 @@ impl DbPoolState {
         Ok(rows)
     }
 
+    /// Streams one query to a file, under the same read-only guard as `select_read_only`.
     pub async fn export_query(
         &self,
         connection: &ConnectionInput,
@@ -324,7 +351,8 @@ impl DbPoolState {
         let rows = match self.get(connection).await? {
             DatabasePool::Postgres(pool) => {
                 let wrapped_sql = postgres_text_wrapped_query(sql);
-                let mut rows = sqlx::query(&wrapped_sql).fetch(&pool);
+                let mut tx = pool.begin_with("BEGIN READ ONLY").await.map_err(to_error)?;
+                let mut rows = sqlx::query(&wrapped_sql).fetch(&mut *tx);
                 let mut count = 0;
                 while let Some(row) = rows.try_next().await.map_err(to_error)? {
                     writer.write_row(&pg_row_to_json(&row)?).await?;
@@ -333,7 +361,11 @@ impl DbPoolState {
                 count
             }
             DatabasePool::Mysql(pool) => {
-                let mut rows = sqlx::query(sql).fetch(&pool);
+                let mut tx = pool
+                    .begin_with("START TRANSACTION READ ONLY")
+                    .await
+                    .map_err(to_error)?;
+                let mut rows = sqlx::query(sql).fetch(&mut *tx);
                 let mut count = 0;
                 while let Some(row) = rows.try_next().await.map_err(to_error)? {
                     writer.write_row(&mysql_row_to_json(&row)?).await?;
@@ -341,7 +373,8 @@ impl DbPoolState {
                 }
                 count
             }
-            DatabasePool::Sqlite(pool) => {
+            DatabasePool::Sqlite(_) => {
+                let pool = self.sqlite_reader(connection).await?;
                 let mut rows = sqlx::query(sql).fetch(&pool);
                 let mut count = 0;
                 while let Some(row) = rows.try_next().await.map_err(to_error)? {
@@ -523,14 +556,30 @@ fn log_slow(kind: &str, started: Instant, detail: &str) {
     }
 }
 
+/// Every write goes through here, so a production connection cannot be changed by a
+/// caller that forgot to ask, the MCP server included.
+fn ensure_write_allowed(connection: &ConnectionInput) -> Result<(), String> {
+    if connection.production && !connection.write_confirmed {
+        return Err(
+            "This is a production connection: each write must be confirmed in Romeu SQL.".into(),
+        );
+    }
+    Ok(())
+}
+
 fn postgres_text_wrapped_query(sql: &str) -> String {
     let trimmed = sql.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("select ") && !lower.starts_with("with ") {
+    let first_word = trimmed
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if first_word != "select" && first_word != "with" {
         return trimmed.to_string();
     }
 
-    format!("SELECT to_jsonb(row_data) AS row FROM ({trimmed}) AS row_data")
+    // The line break keeps a trailing `--` comment from swallowing the closing parenthesis.
+    format!("SELECT to_jsonb(row_data) AS row FROM ({trimmed}\n) AS row_data")
 }
 
 fn to_error(error: sqlx::Error) -> String {
@@ -774,7 +823,157 @@ mod tests {
             password: Some(
                 std::env::var("ROMEU_SQL_TEST_PG_PASSWORD").unwrap_or_else(|_| "postgres".into()),
             ),
+            ssl_mode: None,
+            ssl_root_cert: None,
+            production: false,
+            write_confirmed: false,
         })
+    }
+
+    async fn count_items(state: &DbPoolState, connection: &ConnectionInput) -> Value {
+        let rows = state
+            .select(
+                connection,
+                "SELECT COUNT(*) AS total FROM romeu_sql_ro_items",
+            )
+            .await
+            .expect("count rows");
+        rows[0]["total"].clone()
+    }
+
+    #[tokio::test]
+    async fn sqlite_reads_cannot_write_and_leave_writes_working() {
+        let dir = std::env::temp_dir();
+        let id = Uuid::new_v4();
+        let database = dir.join(format!("romeu-ro-{id}.db"));
+        let export = dir.join(format!("romeu-ro-{id}.json"));
+        File::create(&database).await.expect("create database file");
+        let connection = ConnectionInput {
+            engine: DbEngine::Sqlite,
+            host: database.to_string_lossy().into_owned(),
+            port: String::new(),
+            database: String::new(),
+            username: String::new(),
+            password: None,
+            ssl_mode: None,
+            ssl_root_cert: None,
+            production: false,
+            write_confirmed: false,
+        };
+        let state = DbPoolState::new();
+        let locked = ConnectionInput {
+            production: true,
+            ..connection.clone()
+        };
+        let create = "CREATE TABLE romeu_sql_ro_locked (id INT)";
+        assert!(state.execute(&locked, create, &[]).await.is_err());
+        assert!(state.execute_write(&locked, create).await.is_err());
+        assert!(state
+            .execute_single_row(&locked, create, &[])
+            .await
+            .is_err());
+        let confirmed = ConnectionInput {
+            write_confirmed: true,
+            ..locked
+        };
+        assert!(state.execute(&confirmed, create, &[]).await.is_ok());
+
+        for sql in [
+            "CREATE TABLE romeu_sql_ro_items (id INT)",
+            "INSERT INTO romeu_sql_ro_items VALUES (1), (2)",
+        ] {
+            state.execute(&connection, sql, &[]).await.expect(sql);
+        }
+
+        let write = "WITH x AS (SELECT 1) DELETE FROM romeu_sql_ro_items";
+        assert!(state
+            .select_read_only(&connection, write, usize::MAX)
+            .await
+            .is_err());
+        assert!(state
+            .export_query(
+                &connection,
+                write,
+                &export.to_string_lossy(),
+                ExportFormat::Json
+            )
+            .await
+            .is_err());
+        assert_eq!(count_items(&state, &connection).await, json!(2));
+
+        state
+            .execute(
+                &connection,
+                "INSERT INTO romeu_sql_ro_items VALUES (3)",
+                &[],
+            )
+            .await
+            .expect("writes still work after a read");
+        let (rows, _) = state
+            .select_read_only(&connection, "SELECT id FROM romeu_sql_ro_items", usize::MAX)
+            .await
+            .expect("read rows");
+        assert_eq!(rows.len(), 3);
+
+        for reader in state.sqlite_readers.read().await.values() {
+            reader.close().await;
+        }
+        if let Ok(DatabasePool::Sqlite(pool)) = state.get(&connection).await {
+            pool.close().await;
+        }
+        let _ = std::fs::remove_file(database);
+        let _ = std::fs::remove_file(export);
+    }
+
+    #[tokio::test]
+    async fn postgres_reads_cannot_write_through_functions_when_enabled() {
+        let Some(connection) = postgres_connection_from_env() else {
+            return;
+        };
+        let state = DbPoolState::new();
+        for sql in [
+            "DROP TABLE IF EXISTS romeu_sql_ro_items",
+            "CREATE TABLE romeu_sql_ro_items AS SELECT 1 AS id",
+            "CREATE OR REPLACE FUNCTION romeu_sql_ro_wipe() RETURNS int LANGUAGE plpgsql AS 'BEGIN DELETE FROM romeu_sql_ro_items; RETURN 1; END'",
+        ] {
+            state.execute(&connection, sql, &[]).await.expect(sql);
+        }
+
+        let export = std::env::temp_dir().join(format!("romeu-ro-{}.json", Uuid::new_v4()));
+        let write = "SELECT romeu_sql_ro_wipe()";
+        let error = state
+            .select_read_only(&connection, write, usize::MAX)
+            .await
+            .expect_err("the function must not write");
+        assert!(error.contains("read-only transaction"), "{error}");
+        assert!(state
+            .export_query(
+                &connection,
+                write,
+                &export.to_string_lossy(),
+                ExportFormat::Json
+            )
+            .await
+            .is_err());
+        assert_eq!(count_items(&state, &connection).await, json!(1));
+
+        let (rows, _) = state
+            .select_read_only(
+                &connection,
+                "SELECT\n id FROM romeu_sql_ro_items -- note",
+                usize::MAX,
+            )
+            .await
+            .expect("line breaks and trailing comments work");
+        assert_eq!(rows[0]["id"], json!(1));
+
+        for sql in [
+            "DROP FUNCTION romeu_sql_ro_wipe()",
+            "DROP TABLE romeu_sql_ro_items",
+        ] {
+            state.execute(&connection, sql, &[]).await.expect(sql);
+        }
+        let _ = std::fs::remove_file(export);
     }
 
     #[tokio::test]

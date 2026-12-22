@@ -6,7 +6,9 @@ import {
 } from "./workspaceTabs";
 import {
   createWorkspaceTab,
+  type DataTab,
   type DataViewMode,
+  METRICS_TAB_ID,
   type WorkspaceTab,
   type WorkspaceTabStatePatch,
 } from "./types";
@@ -44,17 +46,23 @@ export function useWorkspaceTabs({
     [defaultPageSize, defaultViewMode, queryLimit],
   );
 
-  const openTable = useCallback((tableName: string, forceNew = false) => {
+  const openTable = useCallback((tableName: string, forceNew = false, dataTab?: DataTab) => {
     setWorkspace((currentWorkspace) => {
       const existingTab = forceNew
         ? undefined
         : currentWorkspace.tabs.find((tab) => tab.id === currentWorkspace.activeTabId && tab.tableName === tableName) ??
           currentWorkspace.tabs.find((tab) => tab.tableName === tableName);
-      const nextTab = existingTab ?? createTab(tableName);
+      const openedTab = existingTab ?? createTab(tableName);
+      const nextTab = dataTab
+        ? { ...openedTab, state: { ...openedTab.state, activeDataTab: dataTab } }
+        : openedTab;
 
-      return existingTab
-        ? { ...currentWorkspace, activeTabId: nextTab.id }
-        : { tabs: [...currentWorkspace.tabs, nextTab], activeTabId: nextTab.id };
+      return {
+        tabs: existingTab
+          ? currentWorkspace.tabs.map((tab) => (tab.id === nextTab.id ? nextTab : tab))
+          : [...currentWorkspace.tabs, nextTab],
+        activeTabId: nextTab.id,
+      };
     });
   }, [createTab]);
 
@@ -65,7 +73,7 @@ export function useWorkspaceTabs({
 
   const selectTab = useCallback((tabId: string | null) => {
     setWorkspace((currentWorkspace) => (
-      tabId === null || currentWorkspace.tabs.some((tab) => tab.id === tabId)
+      tabId === null || tabId === METRICS_TAB_ID || currentWorkspace.tabs.some((tab) => tab.id === tabId)
         ? { ...currentWorkspace, activeTabId: tabId }
         : currentWorkspace
     ));

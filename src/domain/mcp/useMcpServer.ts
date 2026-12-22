@@ -32,7 +32,7 @@ export function useMcpServer(connections: Connection[], settings: AppSettings) {
     [connections, permissions]
   );
   const sharedKey = shared
-    .map(({ connection: c, access }) => [c.id, access, c.name, c.type, c.host, c.port, c.database, c.username, c.hasSavedPassword].join("|"))
+    .map(({ connection: c, access }) => [c.id, access, c.name, c.type, c.host, c.port, c.database, c.username, c.hasSavedPassword, c.sslMode, c.sslRootCert, c.production].join("|"))
     .join(",");
 
   useEffect(() => {

@@ -1,15 +1,20 @@
 use super::dialect;
 use super::pool::DbPoolState;
 use super::types::{
-    BenchmarkAnalyzeResult, BenchmarkTableResult, ClusterPermissionInfo, ClusterUserInfo,
-    ColumnInfo, ConnectionInput, DbEngine, DeleteCascadeImpact, ExportFormat, ExportResult,
-    ForeignKeyInfo, IndexInfo, JsonRow, RowQueryOptions, SchemaDiagramColumn,
-    SchemaDiagramForeignKey, SchemaDiagramMetadata, TableInfo,
+    BenchmarkAnalyzeResult, BenchmarkNote, BenchmarkProgress, BenchmarkTableResult,
+    ClusterPermissionInfo, ClusterUserInfo, ColumnInfo, ConnectionInput, DbEngine,
+    DeleteCascadeImpact, ExportFormat, ExportResult, ForeignKeyInfo, IndexInfo, JsonRow,
+    RowQueryOptions, SchemaDiagramColumn, SchemaDiagramForeignKey, SchemaDiagramMetadata,
+    SlowQueries, SlowQueryOrder, SlowQueryStatus, TableInfo,
 };
+use crate::mcp::validate_read_only_sql;
+use futures_util::future::join_all;
+use futures_util::{stream, StreamExt};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::time::{Duration, Instant};
+use tauri::ipc::Channel;
 use tauri::State;
 use tokio::time::timeout;
 
@@ -17,6 +22,11 @@ type DbResult<T> = Result<T, String>;
 const DEFAULT_QUERY_TIMEOUT_MS: u64 = 60_000;
 const MIN_QUERY_TIMEOUT_MS: u64 = 1_000;
 const MAX_QUERY_TIMEOUT_MS: u64 = 600_000;
+const BENCHMARK_SCAN_ROWS: i64 = 10_000;
+const BENCHMARK_TABLE_QUERY_TIMEOUT_MS: u64 = 10_000;
+// Below the pool size, so the UI can still query during a run.
+const BENCHMARK_CONCURRENCY: usize = 3;
+const BENCHMARK_LATENCY_ROUNDS: usize = 3;
 
 fn normalized_timeout_ms(query_timeout_ms: Option<u64>) -> u64 {
     query_timeout_ms
@@ -118,6 +128,8 @@ pub(crate) fn tables_from_rows(rows: &[JsonRow]) -> Vec<TableInfo> {
                 table_type,
                 estimated_rows: None,
                 total_bytes: None,
+                reads: None,
+                writes: None,
             }
         })
         .collect()
@@ -134,6 +146,104 @@ pub async fn db_list_table_stats(
             .select(&connection, &dialect::list_table_stats(&connection))
             .await?;
         Ok(rows.iter().map(normalize_table_stats).collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn db_database_activity(
+    state: State<'_, DbPoolState>,
+    connection: ConnectionInput,
+    query_timeout_ms: Option<u64>,
+) -> DbResult<Option<JsonRow>> {
+    with_query_timeout(query_timeout_ms, async {
+        let sql = dialect::database_activity(&connection)?;
+        Ok(state.select(&connection, &sql).await?.into_iter().next())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn db_table_metrics(
+    state: State<'_, DbPoolState>,
+    connection: ConnectionInput,
+    query_timeout_ms: Option<u64>,
+) -> DbResult<Vec<JsonRow>> {
+    with_query_timeout(query_timeout_ms, async {
+        let sql = dialect::table_metrics(&connection)?;
+        state.select(&connection, &sql).await
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn db_slow_queries(
+    state: State<'_, DbPoolState>,
+    connection: ConnectionInput,
+    query_timeout_ms: Option<u64>,
+    order: SlowQueryOrder,
+) -> DbResult<SlowQueries> {
+    with_query_timeout(
+        query_timeout_ms,
+        load_slow_queries(&state, &connection, order),
+    )
+    .await
+}
+
+async fn load_slow_queries(
+    state: &DbPoolState,
+    connection: &ConnectionInput,
+    order: SlowQueryOrder,
+) -> DbResult<SlowQueries> {
+    let support_sql = dialect::slow_query_support(connection)?;
+    let support = state
+        .select(connection, &support_sql)
+        .await?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let flag = |key: &str| support.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let preloaded = support
+        .get("preload")
+        .and_then(Value::as_str)
+        .map(|libraries| libraries.contains("pg_stat_statements"));
+    let without_rows = |status| SlowQueries {
+        status,
+        preloaded,
+        rows: Vec::new(),
+    };
+
+    let Some(schema) = support.get("schema").and_then(Value::as_str) else {
+        return Ok(without_rows(if flag("available") {
+            SlowQueryStatus::NotInstalled
+        } else {
+            SlowQueryStatus::Unavailable
+        }));
+    };
+    let sql = dialect::slow_queries(schema, flag("hasExecTime"), order);
+    match state.select(connection, &sql).await {
+        Ok(rows) => Ok(SlowQueries {
+            status: SlowQueryStatus::Ready,
+            preloaded,
+            rows,
+        }),
+        Err(error) if error.contains("shared_preload_libraries") => {
+            Ok(without_rows(SlowQueryStatus::NotLoaded))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[tauri::command]
+pub async fn db_diagnose_table(
+    state: State<'_, DbPoolState>,
+    connection: ConnectionInput,
+    query_timeout_ms: Option<u64>,
+    table_name: String,
+) -> DbResult<Option<JsonRow>> {
+    with_query_timeout(query_timeout_ms, async {
+        let sql = dialect::diagnose_table(&connection, &table_name)?;
+        Ok(state.select(&connection, &sql).await?.into_iter().next())
     })
     .await
 }
@@ -158,126 +268,209 @@ pub async fn db_benchmark_analyze(
     state: State<'_, DbPoolState>,
     connection: ConnectionInput,
     query_timeout_ms: Option<u64>,
+    on_progress: Channel<BenchmarkProgress>,
 ) -> DbResult<BenchmarkAnalyzeResult> {
-    with_query_timeout(query_timeout_ms, async {
-        let started = Instant::now();
-        let stats_rows = state
-            .select(&connection, &dialect::list_table_stats(&connection))
-            .await?;
-        let stats = stats_rows
-            .iter()
-            .map(normalize_table_stats)
-            .collect::<Vec<_>>();
-        let mut tables = Vec::new();
-
-        for table in stats
-            .iter()
-            .filter(|table| !table.table_type.contains("view"))
-        {
-            let table_started = Instant::now();
-            let mut notes = Vec::new();
-
-            let index_started = Instant::now();
-            let index_count = match state
-                .select(
-                    &connection,
-                    &dialect::list_indexes(&connection, &table.name),
-                )
-                .await
-            {
-                Ok(rows) => rows.len() as i64,
-                Err(error) => {
-                    notes.push(format!("Index scan failed: {error}"));
-                    0
-                }
-            };
-            let index_ms = index_started.elapsed().as_secs_f64() * 1000.0;
-
-            let count_started = Instant::now();
-            let count_ms = match dialect::count_rows(&connection, &table.name, None) {
-                Ok(sql) => match state.select(&connection, &sql).await {
-                    Ok(_) => count_started.elapsed().as_secs_f64() * 1000.0,
-                    Err(error) => {
-                        notes.push(format!("Count failed: {error}"));
-                        0.0
-                    }
-                },
-                Err(error) => {
-                    notes.push(format!("Count SQL failed: {error}"));
-                    0.0
-                }
-            };
-
-            let sample_started = Instant::now();
-            let sample_ms = match dialect::select_rows(&connection, &table.name, 25, 0, None, None)
-            {
-                Ok(sql) => match state.select(&connection, &sql).await {
-                    Ok(_) => sample_started.elapsed().as_secs_f64() * 1000.0,
-                    Err(error) => {
-                        notes.push(format!("Sample failed: {error}"));
-                        0.0
-                    }
-                },
-                Err(error) => {
-                    notes.push(format!("Sample SQL failed: {error}"));
-                    0.0
-                }
-            };
-
-            if index_count == 0 && table.estimated_rows.unwrap_or_default() > 10_000 {
-                notes.push("Large table without visible indexes".into());
-            }
-            if count_ms > 750.0 {
-                notes.push("COUNT scan is slow".into());
-            }
-            if sample_ms > 250.0 {
-                notes.push("Sample read is slow".into());
-            }
-            if index_ms > 250.0 {
-                notes.push("Index metadata scan is slow".into());
-            }
-
-            let score = table_score(table.estimated_rows, index_count, count_ms, sample_ms);
-            tables.push(BenchmarkTableResult {
-                table_name: table.name.clone(),
-                estimated_rows: table.estimated_rows,
-                total_bytes: table.total_bytes,
-                index_count,
-                count_ms,
-                sample_ms,
-                total_ms: table_started.elapsed().as_secs_f64() * 1000.0,
-                score,
-                grade: score_grade(score),
-                notes,
-            });
-        }
-
-        tables.sort_by(|left, right| {
-            left.score
-                .cmp(&right.score)
-                .then_with(|| right.total_ms.total_cmp(&left.total_ms))
-        });
-
-        let average_score = if tables.is_empty() {
-            0
-        } else {
-            tables.iter().map(|table| table.score).sum::<i64>() / tables.len() as i64
-        };
-        let slowest_table = tables
-            .iter()
-            .max_by(|left, right| left.total_ms.total_cmp(&right.total_ms))
-            .map(|table| table.table_name.clone());
-
-        Ok(BenchmarkAnalyzeResult {
-            database: connection.database,
-            table_count: tables.len() as i64,
-            average_score,
-            slowest_table,
-            total_ms: started.elapsed().as_secs_f64() * 1000.0,
-            tables,
-        })
-    })
+    run_benchmark(
+        state.inner().clone(),
+        connection,
+        query_timeout_ms,
+        move |progress| {
+            let _ = on_progress.send(progress);
+        },
+    )
     .await
+}
+
+/// Timeouts apply to each query, not to the whole run: a database with hundreds
+/// of tables cannot finish within a single query timeout.
+async fn run_benchmark(
+    state: DbPoolState,
+    connection: ConnectionInput,
+    query_timeout_ms: Option<u64>,
+    on_progress: impl Fn(BenchmarkProgress),
+) -> DbResult<BenchmarkAnalyzeResult> {
+    let started = Instant::now();
+    let stats_sql = dialect::list_table_stats(&connection);
+    let index_sql = dialect::list_index_counts(&connection);
+    let (stats_rows, index_rows) = tokio::try_join!(
+        with_query_timeout(query_timeout_ms, state.select(&connection, &stats_sql)),
+        with_query_timeout(query_timeout_ms, state.select(&connection, &index_sql)),
+    )?;
+    let index_counts = index_rows
+        .iter()
+        .map(|row| {
+            (
+                get_string(row, &["tableName"]),
+                get_number(row, &["indexCount"]).unwrap_or(0),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let stats = stats_rows
+        .iter()
+        .map(normalize_table_stats)
+        .filter(|table| !table.table_type.contains("view"))
+        .collect::<Vec<_>>();
+
+    let total = stats.len();
+    let table_timeout_ms =
+        normalized_timeout_ms(query_timeout_ms).min(BENCHMARK_TABLE_QUERY_TIMEOUT_MS);
+    on_progress(BenchmarkProgress { done: 0, total });
+    let latency_ms = measure_latency(&state, &connection, table_timeout_ms).await?;
+
+    let mut pending = stream::iter(stats.into_iter().map(|table| {
+        let index_count = index_counts.get(&table.name).copied().unwrap_or(0);
+        benchmark_table(
+            state.clone(),
+            connection.clone(),
+            table,
+            index_count,
+            table_timeout_ms,
+            latency_ms,
+        )
+    }))
+    .buffer_unordered(BENCHMARK_CONCURRENCY);
+
+    let mut tables = Vec::with_capacity(total);
+    while let Some(result) = pending.next().await {
+        tables.push(result);
+        on_progress(BenchmarkProgress {
+            done: tables.len(),
+            total,
+        });
+    }
+
+    tables.sort_by(|left, right| {
+        left.score
+            .cmp(&right.score)
+            .then_with(|| right.total_ms.total_cmp(&left.total_ms))
+    });
+
+    let average_score = if tables.is_empty() {
+        0
+    } else {
+        tables.iter().map(|table| table.score).sum::<i64>() / tables.len() as i64
+    };
+    let slowest_table = tables
+        .iter()
+        .max_by(|left, right| left.total_ms.total_cmp(&right.total_ms))
+        .map(|table| table.table_name.clone());
+
+    Ok(BenchmarkAnalyzeResult {
+        database: connection.database.clone(),
+        table_count: tables.len() as i64,
+        average_score,
+        slowest_table,
+        latency_ms,
+        total_ms: started.elapsed().as_secs_f64() * 1000.0,
+        tables,
+    })
+}
+
+/// Median time of an empty query at the benchmark's own concurrency. On a remote
+/// database this is mostly network time, which says nothing about the tables.
+async fn measure_latency(
+    state: &DbPoolState,
+    connection: &ConnectionInput,
+    timeout_ms: u64,
+) -> DbResult<f64> {
+    let mut samples = Vec::new();
+    // Round 0 only opens the connections, so no table pays for the handshake.
+    for round in 0..=BENCHMARK_LATENCY_ROUNDS {
+        let probes = (0..BENCHMARK_CONCURRENCY).map(|slot| async move {
+            let sql = dialect::latency_probe(round * BENCHMARK_CONCURRENCY + slot);
+            timed_select(state, connection, &sql, timeout_ms).await
+        });
+        for (elapsed_ms, error) in join_all(probes).await {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            if round > 0 {
+                samples.push(elapsed_ms);
+            }
+        }
+    }
+    samples.sort_by(f64::total_cmp);
+    Ok(samples[samples.len() / 2])
+}
+
+async fn benchmark_table(
+    state: DbPoolState,
+    connection: ConnectionInput,
+    table: TableInfo,
+    index_count: i64,
+    timeout_ms: u64,
+    latency_ms: f64,
+) -> BenchmarkTableResult {
+    let mut notes = Vec::new();
+    let mut note = |code, detail| notes.push(BenchmarkNote { code, detail });
+
+    let count_sql = dialect::bounded_scan(&connection, &table.name, BENCHMARK_SCAN_ROWS);
+    let (count_ms, count_error) = timed_select(&state, &connection, &count_sql, timeout_ms).await;
+
+    let (sample_ms, sample_error) =
+        match dialect::select_rows(&connection, &table.name, 25, 0, None, None) {
+            Ok(sql) => timed_select(&state, &connection, &sql, timeout_ms).await,
+            Err(error) => (0.0, Some(error)),
+        };
+    let count_ms = (count_ms - latency_ms).max(0.0);
+    let sample_ms = (sample_ms - latency_ms).max(0.0);
+
+    if let Some(error) = &count_error {
+        note("scan_failed", Some(error.clone()));
+    }
+    if let Some(error) = &sample_error {
+        note("sample_failed", Some(error.clone()));
+    }
+    if index_count == 0 && table.estimated_rows.unwrap_or_default() > 10_000 {
+        note("no_index", None);
+    }
+    if count_error.is_none() && count_ms > 750.0 {
+        note("slow_scan", None);
+    }
+    if sample_error.is_none() && sample_ms > 250.0 {
+        note("slow_sample", None);
+    }
+
+    // A failed query gets the full penalty instead of looking instantaneous.
+    let score = table_score(
+        table.estimated_rows,
+        index_count,
+        if count_error.is_some() {
+            f64::INFINITY
+        } else {
+            count_ms
+        },
+        if sample_error.is_some() {
+            f64::INFINITY
+        } else {
+            sample_ms
+        },
+    );
+    BenchmarkTableResult {
+        table_name: table.name,
+        estimated_rows: table.estimated_rows,
+        total_bytes: table.total_bytes,
+        index_count,
+        count_ms,
+        sample_ms,
+        total_ms: count_ms + sample_ms,
+        score,
+        grade: score_grade(score),
+        notes,
+    }
+}
+
+async fn timed_select(
+    state: &DbPoolState,
+    connection: &ConnectionInput,
+    sql: &str,
+    timeout_ms: u64,
+) -> (f64, Option<String>) {
+    let started = Instant::now();
+    let error = with_query_timeout(Some(timeout_ms), state.select(connection, sql))
+        .await
+        .err();
+    (started.elapsed().as_secs_f64() * 1000.0, error)
 }
 
 #[tauri::command]
@@ -592,6 +785,8 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
     statements
 }
 
+const WRITE_HINT: &str = "To change data, use the SQL console.";
+
 #[tauri::command]
 pub async fn db_select_query(
     state: State<'_, DbPoolState>,
@@ -599,13 +794,12 @@ pub async fn db_select_query(
     query_timeout_ms: Option<u64>,
     query: String,
 ) -> DbResult<Vec<JsonRow>> {
-    let trimmed = query.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("select ") && !lower.starts_with("with ") {
-        return Err("Query tab only runs SELECT/WITH statements.".into());
-    }
+    let statement = validate_read_only_sql(&query, connection.engine, WRITE_HINT)?;
     with_query_timeout(query_timeout_ms, async {
-        state.select(&connection, trimmed).await
+        let (rows, _) = state
+            .select_read_only(&connection, &statement, usize::MAX)
+            .await?;
+        Ok(rows)
     })
     .await
 }
@@ -619,15 +813,11 @@ pub async fn db_export_query(
     path: String,
     format: ExportFormat,
 ) -> DbResult<ExportResult> {
-    let trimmed = query.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("select ") && !lower.starts_with("with ") {
-        return Err("Export only runs SELECT/WITH statements.".into());
-    }
+    let statement = validate_read_only_sql(&query, connection.engine, WRITE_HINT)?;
 
     with_query_timeout(query_timeout_ms, async {
         let rows = state
-            .export_query(&connection, trimmed, &path, format)
+            .export_query(&connection, &statement, &path, format)
             .await?;
         Ok(ExportResult { path, rows })
     })
@@ -814,6 +1004,8 @@ fn normalize_table_stats(row: &JsonRow) -> TableInfo {
         table_type: get_string(row, &["type", "table_type", "TABLE_TYPE"]).to_ascii_lowercase(),
         estimated_rows: get_number(row, &["estimatedRows", "table_rows", "TABLE_ROWS", "rows"]),
         total_bytes: get_number(row, &["totalBytes", "total_bytes", "bytes"]),
+        reads: get_number(row, &["reads"]),
+        writes: get_number(row, &["writes"]),
     }
 }
 
@@ -972,4 +1164,73 @@ fn number_eq(value: Option<&Value>, expected: i64) -> bool {
 
 fn string_eq(value: Option<&Value>, expected: &str) -> bool {
     value.and_then(value_to_string).as_deref() == Some(expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[tokio::test]
+    async fn benchmark_covers_every_table_and_penalizes_failures() {
+        let path = std::env::temp_dir().join(format!("romeu-bench-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::File::create(&path).unwrap();
+        let connection: ConnectionInput = serde_json::from_value(serde_json::json!({
+            "id": "bench", "name": "bench", "type": "sqlite",
+            "host": path.to_string_lossy(), "port": "", "database": "main",
+            "username": "", "password": null
+        }))
+        .unwrap();
+        let state = DbPoolState::new();
+        for index in 0..12 {
+            let sql = format!("CREATE TABLE t{index} (id INTEGER, code TEXT UNIQUE)");
+            state.execute(&connection, &sql, &[]).await.unwrap();
+        }
+        state
+            .execute(&connection, "CREATE VIEW ignored AS SELECT * FROM t0", &[])
+            .await
+            .unwrap();
+
+        let progress = RefCell::new(Vec::new());
+        let result = run_benchmark(state.clone(), connection.clone(), None, |step| {
+            progress.borrow_mut().push((step.done, step.total));
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(result.table_count, 12);
+        assert!(result.tables.iter().all(|table| table.index_count == 1));
+        assert!(result.tables.iter().all(|table| table.notes.is_empty()));
+        assert_eq!(progress.borrow().first(), Some(&(0, 12)));
+        assert_eq!(progress.borrow().last(), Some(&(12, 12)));
+
+        assert!(result.latency_ms > 0.0);
+
+        let first = TableInfo {
+            name: "t0".into(),
+            table_type: "table".into(),
+            estimated_rows: None,
+            total_bytes: None,
+            reads: None,
+            writes: None,
+        };
+        let distant =
+            benchmark_table(state.clone(), connection.clone(), first, 1, 1_000, 5_000.0).await;
+        assert_eq!((distant.total_ms, distant.score), (0.0, 100));
+
+        let missing = TableInfo {
+            name: "missing".into(),
+            table_type: "table".into(),
+            estimated_rows: None,
+            total_bytes: None,
+            reads: None,
+            writes: None,
+        };
+        let failed = benchmark_table(state, connection, missing, 0, 1_000, 0.0).await;
+        assert_eq!(failed.score, 35);
+        let codes: Vec<_> = failed.notes.iter().map(|note| note.code).collect();
+        assert_eq!(codes, ["scan_failed", "sample_failed"]);
+        let _ = std::fs::remove_file(&path);
+    }
 }

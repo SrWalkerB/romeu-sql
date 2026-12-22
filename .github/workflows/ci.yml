@@ -12,6 +12,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
@@ -82,8 +83,9 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Check Tauri crate
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+      # Shares the compiled dependencies with the tests; cargo check would not.
+      - name: Build Tauri crate
+        run: cargo build --manifest-path src-tauri/Cargo.toml
 
   postgres-integration:
     name: Rust integration tests with Postgres

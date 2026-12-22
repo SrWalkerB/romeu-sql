@@ -9,6 +9,8 @@ import { InsertDataModal } from "./InsertDataModal";
 import { ExplorerHeader } from "./explorer/ExplorerHeader";
 import { SqlConsole } from "./explorer/SqlConsole";
 import { TableBrowser } from "./explorer/TableBrowser";
+import { MetricsView } from "./metrics/MetricsView";
+import { TableDiagnosisView } from "./explorer/TableDiagnosisView";
 import { DataPreview } from "./explorer/DataPreview";
 import { SchemaDiagram } from "./explorer/SchemaDiagram";
 import { toast } from "@/components/ui/toast";
@@ -36,7 +38,7 @@ import {
   selectRowsPage,
   updateRow,
 } from "@/domain/database/service";
-import type { ForeignKeyInfo } from "@/domain/database/types";
+import type { BenchmarkProgress, ForeignKeyInfo } from "@/domain/database/types";
 import type {
   ConsoleTab,
   DataTab,
@@ -58,6 +60,10 @@ interface Props {
   openCreateDbOnMount?: boolean;
   onModalOpened?: () => void;
   workspaceTab: WorkspaceTab | null;
+  isDiagramOpen: boolean;
+  isMetricsOpen: boolean;
+  onOpenDiagnosis: (tableName: string) => void;
+  onDiagramOpenChange: (open: boolean) => void;
   onTableSelected?: (tableName: string | null) => void;
   onWorkspaceTabChange: (tabId: string, patch: WorkspaceTabStatePatch) => void;
   foreignKeyNavigation?: { tableName: string; whereClause: string; token: number } | null;
@@ -79,6 +85,10 @@ export function DatabaseExplorer({
   openCreateDbOnMount,
   onModalOpened,
   workspaceTab,
+  isDiagramOpen,
+  isMetricsOpen,
+  onOpenDiagnosis,
+  onDiagramOpenChange: setIsDiagramOpen,
   onTableSelected,
   onWorkspaceTabChange,
   foreignKeyNavigation,
@@ -89,7 +99,6 @@ export function DatabaseExplorer({
   const { settings } = useSettings();
   const appSettings = settings ?? DEFAULT_APP_SETTINGS;
   const selectedTable = workspaceTab?.tableName ?? null;
-  const [isDiagramOpen, setIsDiagramOpen] = useState(false);
   const [browserState, setBrowserState] = useState<WorkspaceTabState>(() => createWorkspaceTab("", {
     pageSize: appSettings.dataView.defaultPageSize,
     viewMode: appSettings.dataView.defaultViewMode,
@@ -174,11 +183,7 @@ export function DatabaseExplorer({
 
   useEffect(() => {
     setIsDiagramOpen(false);
-  }, [connection.id, connection.database]);
-
-  useEffect(() => {
-    setIsDiagramOpen(false);
-  }, [selectedTable]);
+  }, [connection.id, connection.database, selectedTable, setIsDiagramOpen]);
 
   useEffect(() => {
     if (!foreignKeyNavigation || foreignKeyNavigation.tableName !== selectedTable || !workspaceTab) return;
@@ -218,8 +223,10 @@ export function DatabaseExplorer({
 
   const { data: tableStats = [] } = useQuery({
     queryKey: ["tableStats", connection.id, connection.database],
-    queryFn: () => listTableStats(connection),
-    enabled: !!connection.id && tables.length > 0 && !loadingTables,
+    // Usage counters keep moving, so refetch when the user comes back to the table list.
+    queryFn: () => listTableStats(connection, { force: true }),
+    staleTime: 30_000,
+    enabled: !!connection.id && !selectedTable && tables.length > 0 && !loadingTables,
   });
 
   const schemaDiagramQuery = useQuery({
@@ -404,21 +411,18 @@ export function DatabaseExplorer({
     },
   });
 
+  const [benchmarkProgress, setBenchmarkProgress] = useState<BenchmarkProgress | null>(null);
   const benchmarkMutation = useMutation({
-    mutationFn: () => benchmarkAnalyze(connection),
+    mutationFn: () => benchmarkAnalyze(connection, setBenchmarkProgress),
     onMutate: () => {
-      if (workspaceTab) updateWorkspaceState(workspaceTab.id, {
-        activeTask: t("table_browser.benchmark"),
-        pendingOperation: "benchmark",
-      });
-    },
-    onSettled: () => {
-      if (workspaceTab) updateWorkspaceState(workspaceTab.id, {
-        activeTask: null,
-        pendingOperation: null,
-      });
+      setBenchmarkProgress(null);
     },
   });
+
+  const resetBenchmark = benchmarkMutation.reset;
+  useEffect(() => {
+    resetBenchmark();
+  }, [connection.id, connection.database, resetBenchmark]);
 
   const updateRowMutation = useMutation({
     mutationFn: ({ tableName, original, next }: { tabId: string; tableName: string; original: Record<string, unknown>; next: Record<string, unknown> }) => {
@@ -571,11 +575,11 @@ export function DatabaseExplorer({
         databaseSizeBytes={databaseSizeBytes}
         refreshing={refreshingTables || fetchingRows || countingRows || fetchingDatabaseSize || (isDiagramOpen && schemaDiagramQuery.isFetching)}
         diagramOpen={isDiagramOpen}
-        onToggleDiagram={() => setIsDiagramOpen((open) => !open)}
+        onToggleDiagram={() => setIsDiagramOpen(!isDiagramOpen)}
         onDisconnect={onDisconnect}
       />
 
-      <div className={isDiagramOpen ? "min-h-0 flex-1 overflow-hidden" : selectedTable ? "min-h-0 flex-1 overflow-hidden p-5" : "min-h-0 flex-1 space-y-4 overflow-auto bg-muted/20 p-5"}>
+      <div className={isDiagramOpen ? "min-h-0 flex-1 overflow-hidden" : selectedTable ? "min-h-0 flex-1 overflow-hidden p-5" : "min-h-0 flex-1 overflow-hidden"}>
         {isDiagramOpen ? (
           <SchemaDiagram
             data={schemaDiagramQuery.data}
@@ -602,6 +606,9 @@ export function DatabaseExplorer({
             columns={columns}
             foreignKeys={foreignKeys}
             indexes={indexes}
+            diagnosis={connection.type === "postgres" && (
+              <TableDiagnosisView connection={connection} tableName={selectedTable} />
+            )}
             deleteCascadeImpacts={deleteCascadeImpacts}
             loadingDeleteCascadeImpacts={loadingDeleteCascadeImpacts}
             refreshing={fetchingRows || countingRows}
@@ -683,17 +690,28 @@ export function DatabaseExplorer({
               updateCurrentTab({ pageSize: nextPageSize, page: 0 });
             }}
           />
-        ) : (
+        ) : isMetricsOpen ? (
+          <MetricsView
+            key={`${connection.id}:${connection.database}`}
+            connection={connection}
+            databaseSizeBytes={databaseSizeBytes}
+            onOpenTable={onOpenDiagnosis}
+          />
+        ) : null}
+        {/* Stays mounted so its search, sort and scroll survive opening a table. */}
+        <div className={isDiagramOpen || isMetricsOpen || selectedTable ? "hidden" : "h-full"}>
           <TableBrowser
+            key={`${connection.id}:${connection.database}`}
             tables={tables}
             tableStats={tableStats}
             benchmark={benchmarkMutation.data}
             benchmarking={benchmarkMutation.isPending}
+            benchmarkProgress={benchmarkProgress}
             benchmarkError={benchmarkMutation.error instanceof Error ? benchmarkMutation.error.message : null}
             onBenchmark={() => benchmarkMutation.mutate()}
             onSelectTable={(table) => onTableSelected?.(table)}
           />
-        )}
+        </div>
       </div>
 
       {consoleOpen && (
@@ -736,6 +754,7 @@ export function DatabaseExplorer({
                    (pendingOperation === "insert" && t("data_preview.saving")) ||
                    (pendingOperation === "update" && t("data_preview.saving")) ||
                    (pendingOperation === "delete" && t("data_preview.delete_row")) ||
+                  (benchmarkMutation.isPending && t("table_browser.benchmark")) ||
                   (createTableMutation.isPending && t("modal_create_table.submit")) ||
                   (createDbMutation.isPending && t("modal_create_db.submit")) ||
                   t("data_preview.syncing_rows")}

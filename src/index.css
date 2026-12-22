@@ -9,7 +9,13 @@
   --font-mono: 'Geist Mono Variable', 'Geist Mono', ui-monospace, Consolas, monospace;
 }
 
+/* Chart steps are validated for colorblind separation against --card in each mode. */
 :root {
+  --chart-1: #2a78d6;
+  --chart-2: #eb6834;
+  --chart-3: #1baf7a;
+  --chart-1-deep: #256abf;
+  --chart-1-soft: #9ec5f4;
   --background: oklch(0.993 0.002 255);
   --foreground: oklch(0.21 0.02 262);
   --card: oklch(1 0 0);
@@ -35,6 +41,11 @@
 }
 
 .dark {
+  --chart-1: #3987e5;
+  --chart-2: #d95926;
+  --chart-3: #199e70;
+  --chart-1-deep: #256abf;
+  --chart-1-soft: #17427a;
   --background: oklch(0.185 0.008 265);
   --foreground: oklch(0.95 0.005 260);
   --card: oklch(0.215 0.009 265);

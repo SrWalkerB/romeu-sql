@@ -33,19 +33,17 @@ import {
   Lock,
   RefreshCw,
   Globe,
-  FileCode,
   FolderOpen,
   Check,
   AlertCircle,
   Copy
 } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
 import { testConnection as testDatabaseConnection } from "@/domain/database/service";
-import { hydrateConnectionSecrets } from "@/domain/connections/repository";
+import { getConnectionString, hydrateConnectionSecrets } from "@/domain/connections/repository";
 
-/**
- * Define the schema for connection settings.
- * Mirrored after pgAdmin's extensive configuration options.
- */
+const SSL_MODES = ["disable", "prefer", "require", "verify-ca", "verify-full"] as const;
+
 const connectionSchema = z.object({
   // General Tab
   name: z.string().trim().optional().default(""),
@@ -64,27 +62,9 @@ const connectionSchema = z.object({
   database: z.string().min(1, "modal.validation.database_required"),
   savePassword: z.boolean(),
   role: z.string().optional(),
-  sslMode: z.enum(["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]),
-
-  // SSL Tab
+  sslMode: z.enum(SSL_MODES),
   sslRootCert: z.string().optional(),
-  sslCert: z.string().optional(),
-  sslKey: z.string().optional(),
-  sslCrl: z.string().optional(),
-
-  // SSH Tunnel Tab
-  sshEnabled: z.boolean(),
-  sshHost: z.string().optional(),
-  sshPort: z.string().optional(),
-  sshUser: z.string().optional(),
-  sshAuthMethod: z.enum(["password", "key"]),
-  sshPassword: z.string().optional(),
-  sshIdentityFile: z.string().optional(),
-
-  // Parameters Tab
-  clientEncoding: z.string().optional(),
-  appName: z.string().optional(),
-  connectTimeout: z.string().optional().default("10")
+  production: z.boolean(),
 });
 
 /**
@@ -127,10 +107,8 @@ export function CreateConnectionModal({ isOpen, onClose, connectionToEdit }: Pro
       host: "localhost", 
       port: "5432",
       savePassword: true,
-      sslMode: "disable",
-      sshEnabled: false,
-      sshAuthMethod: "password",
-      connectTimeout: "10"
+      sslMode: "prefer",
+      production: false,
     }
   });
 
@@ -151,11 +129,10 @@ export function CreateConnectionModal({ isOpen, onClose, connectionToEdit }: Pro
         password: hydratedConnection.password || "",
         group: hydratedConnection.group || "Default",
         savePassword: hydratedConnection.savePassword !== false,
-        sshEnabled: false,
-        sshAuthMethod: "password",
-        sslMode: hydratedConnection.sslMode as any || "disable",
+        sslMode: SSL_MODES.find((mode) => mode === hydratedConnection.sslMode) ?? "prefer",
+        sslRootCert: hydratedConnection.sslRootCert || "",
+        production: hydratedConnection.production ?? false,
         connectionUrl: "",
-        connectTimeout: "10",
       });
       setActiveTab("connection");
     }
@@ -172,11 +149,10 @@ export function CreateConnectionModal({ isOpen, onClose, connectionToEdit }: Pro
         username: "",
         password: "",
         savePassword: true,
-        sshEnabled: false,
-        sshAuthMethod: "password",
-        sslMode: "disable",
+        sslMode: "prefer",
+        sslRootCert: "",
+        production: false,
         connectionUrl: "",
-        connectTimeout: "10",
       });
       setActiveTab("connection");
     }
@@ -187,8 +163,7 @@ export function CreateConnectionModal({ isOpen, onClose, connectionToEdit }: Pro
     };
   }, [connectionToEdit, reset, isOpen]);
 
-  const sshEnabled = watch("sshEnabled");
-  const sshAuthMethod = watch("sshAuthMethod");
+  const sslMode = watch("sslMode");
   const connectionUrl = watch("connectionUrl");
 
   // Magic URL Parser
@@ -214,6 +189,9 @@ export function CreateConnectionModal({ isOpen, onClose, connectionToEdit }: Pro
       const dbName = url.pathname.replace('/', '');
       if (dbName) setValue('database', dbName);
 
+      const urlSslMode = SSL_MODES.find((mode) => mode === url.searchParams.get("sslmode"));
+      if (urlSslMode) setValue("sslMode", urlSslMode);
+
     } catch (e) {
       // Not a valid URL yet, skip
     }
@@ -223,14 +201,7 @@ export function CreateConnectionModal({ isOpen, onClose, connectionToEdit }: Pro
 
   const handleCopyConnectionString = () => {
     const data = watch();
-    const protocol = data.type === "postgres" ? "postgresql" : data.type;
-    const user = data.username ? encodeURIComponent(data.username) : "";
-    const pass = data.password ? encodeURIComponent(data.password) : "";
-    const host = data.host || "localhost";
-    const port = data.port || "5432";
-    const db = data.database || "";
-
-    const connectionString = `${protocol}://${user}:${pass}@${host}:${port}/${db}`;
+    const connectionString = getConnectionString({ ...data, port: data.port || "5432", name: "", id: "" });
 
     void navigator.clipboard.writeText(connectionString).then(() => {
       setCopied(true);
@@ -259,6 +230,11 @@ export function CreateConnectionModal({ isOpen, onClose, connectionToEdit }: Pro
     }
   };
 
+  const chooseRootCert = async () => {
+    const path = await open({ filters: [{ name: "PEM", extensions: ["pem", "crt", "cer"] }] });
+    if (path) setValue("sslRootCert", path);
+  };
+
   const onInvalid = (formErrors: FieldErrors<ConnectionFormInput>) => {
     const connectionFields: Array<keyof ConnectionFormInput> = [
       "type",
@@ -275,8 +251,9 @@ export function CreateConnectionModal({ isOpen, onClose, connectionToEdit }: Pro
 
   const onSubmit = async (data: ConnectionFormValues) => {
     const connectionName = data.name || `${data.database}@${data.host}`;
+    const { connectionUrl: _url, ...profile } = data;
     const payload = {
-      ...data,
+      ...profile,
       name: connectionName,
     };
 
@@ -400,7 +377,6 @@ export function CreateConnectionModal({ isOpen, onClose, connectionToEdit }: Pro
                               </SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="disable">{t("modal.ssl_modes.disable")}</SelectItem>
-                                <SelectItem value="allow">{t("modal.ssl_modes.allow")}</SelectItem>
                                 <SelectItem value="prefer">{t("modal.ssl_modes.prefer")}</SelectItem>
                                 <SelectItem value="require">{t("modal.ssl_modes.require")}</SelectItem>
                                 <SelectItem value="verify-ca">{t("modal.ssl_modes.verify_ca")}</SelectItem>
@@ -482,6 +458,34 @@ export function CreateConnectionModal({ isOpen, onClose, connectionToEdit }: Pro
                       </div>
                     </div>
 
+                    {sslMode.startsWith("verify") && (
+                      <div className="space-y-2">
+                        <Label htmlFor="sslRootCert">{t("modal.connection.ssl_root_cert")}</Label>
+                        <div className="flex gap-2">
+                          <Input id="sslRootCert" {...register("sslRootCert")} placeholder={t("modal.connection.ssl_root_cert_placeholder")} className="flex-1" />
+                          <Button type="button" variant="outline" className="h-9 px-3 text-[12px]" onClick={() => void chooseRootCert()}>
+                            <FolderOpen size={14} />
+                            {t("common.browse")}
+                          </Button>
+                        </div>
+                        <p className="text-[12px] text-muted-foreground">{t("modal.connection.ssl_root_cert_hint")}</p>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-4 rounded-md border border-border px-4 py-3">
+                      <div className="space-y-0.5">
+                        <Label htmlFor="production" className="cursor-pointer text-foreground">{t("production.setting")}</Label>
+                        <p className="text-[12px] text-muted-foreground">{t("production.setting_desc")}</p>
+                      </div>
+                      <Controller
+                        name="production"
+                        control={control}
+                        render={({ field }) => (
+                          <Switch id="production" checked={field.value} onCheckedChange={field.onChange} />
+                        )}
+                      />
+                    </div>
+
                     <div className="flex items-center space-x-3 pt-2">
                       <Controller
                         name="savePassword"
@@ -495,132 +499,6 @@ export function CreateConnectionModal({ isOpen, onClose, connectionToEdit }: Pro
                         )}
                       />
                       <Label htmlFor="savePass" className="cursor-pointer text-foreground">{t('modal.connection.save_password')}</Label>
-                    </div>
-                  </div>
-                </TabsContent>
-
-                <TabsContent value="ssl" className="space-y-6 mt-0">
-                  <div className="grid gap-5">
-                    {['sslRootCert', 'sslCert', 'sslKey', 'sslCrl'].map((cert) => (
-                      <div key={cert} className="space-y-2">
-                        <Label>{t(`modal.ssl.${cert.replace('ssl', '').toLowerCase()}`)}</Label>
-                        <div className="flex gap-2">
-                          <div className="relative flex-1 group">
-                            <FileCode className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground/40 group-focus-within:text-primary transition-colors" />
-                            <Input {...register(cert as any)} className="pl-9" placeholder={t("modal.placeholders.certificate_path")} />
-                          </div>
-                          <Button type="button" variant="secondary" size="sm" className="h-9 px-4 text-[13px] font-medium">
-                            <FolderOpen size={14} className="mr-2 opacity-60" />{t("common.browse")}
-                          </Button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </TabsContent>
-
-                <TabsContent value="ssh" className="space-y-6 mt-0">
-                  <div className="space-y-5">
-                    <div className="flex items-center justify-between rounded-md bg-muted/20 p-4">
-                      <div className="space-y-0.5">
-                        <Label className="text-foreground">{t('modal.ssh.use_tunnel')}</Label>
-                        <p className="text-[12px] text-muted-foreground">{t("modal.ssh.bastion_desc")}</p>
-                      </div>
-                      <Controller
-                        name="sshEnabled"
-                        control={control}
-                        render={({ field }) => (
-                          <Switch checked={field.value} onCheckedChange={field.onChange} />
-                        )}
-                      />
-                    </div>
-
-                    {sshEnabled && (
-                      <div className="grid gap-5 animate-in fade-in slide-in-from-top-2 duration-300">
-                        <div className="grid grid-cols-12 gap-4">
-                          <div className="col-span-10 space-y-2">
-                            <Label>{t('modal.ssh.host')}</Label>
-                            <Input {...register("sshHost")} />
-                          </div>
-                          <div className="col-span-2 space-y-2">
-                            <Label>{t('modal.ssh.port')}</Label>
-                            <Input {...register("sshPort")} placeholder="22" className="text-center font-bold" />
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-4">
-                          <div className="space-y-2">
-                            <Label>{t('modal.ssh.user')}</Label>
-                            <Input {...register("sshUser")} />
-                          </div>
-                          <div className="space-y-2">
-                            <Label>{t('modal.ssh.auth_method')}</Label>
-                            <Controller
-                              name="sshAuthMethod"
-                              control={control}
-                              render={({ field }) => (
-                                <Select onValueChange={field.onChange} value={field.value}>
-                                  <SelectTrigger>
-                                    <SelectValue />
-                                  </SelectTrigger>
-                                  <SelectContent>
-                                    <SelectItem value="password">{t("modal.ssh_auth.password")}</SelectItem>
-                                    <SelectItem value="key">{t("modal.ssh_auth.key")}</SelectItem>
-                                  </SelectContent>
-                                </Select>
-                              )}
-                            />
-                          </div>
-                        </div>
-
-                        {sshAuthMethod === "password" ? (
-                          <div className="space-y-2">
-                            <Label>{t('modal.ssh.password')}</Label>
-                            <Input {...register("sshPassword")} type="password" />
-                          </div>
-                        ) : (
-                          <div className="space-y-2">
-                            <Label>{t('modal.ssh.identity_file')}</Label>
-                            <div className="flex gap-2">
-                              <Input {...register("sshIdentityFile")} placeholder={t("modal.placeholders.identity_file")} className="flex-1" />
-                              <Button type="button" variant="secondary" size="sm" className="h-9 text-[13px] font-medium">
-                                <FolderOpen size={14} className="mr-2 opacity-60" />{t("common.browse")}
-                              </Button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </TabsContent>
-
-                <TabsContent value="params" className="space-y-6 mt-0">
-                  <div className="grid gap-5">
-                    <div className="space-y-2">
-                      <Label>{t('modal.params.encoding')}</Label>
-                      <Controller
-                        name="clientEncoding"
-                        control={control}
-                        render={({ field }) => (
-                          <Select onValueChange={field.onChange} value={field.value}>
-                            <SelectTrigger>
-                              <SelectValue placeholder="AUTO" />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="UTF8">UTF8</SelectItem>
-                              <SelectItem value="SQL_ASCII">SQL_ASCII</SelectItem>
-                              <SelectItem value="LATIN1">LATIN1</SelectItem>
-                            </SelectContent>
-                          </Select>
-                        )}
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      <Label>{t('modal.params.app_name')}</Label>
-                      <Input {...register("appName")} placeholder="Romeu SQL Client" />
-                    </div>
-                    <div className="space-y-2">
-                      <Label>{t('modal.params.timeout')}</Label>
-                      <Input {...register("connectTimeout")} type="number" />
                     </div>
                   </div>
                 </TabsContent>

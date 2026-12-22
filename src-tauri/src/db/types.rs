@@ -12,6 +12,15 @@ pub struct ConnectionInput {
     pub database: String,
     pub username: String,
     pub password: Option<String>,
+    #[serde(default)]
+    pub ssl_mode: Option<String>,
+    #[serde(default)]
+    pub ssl_root_cert: Option<String>,
+    #[serde(default)]
+    pub production: bool,
+    /// Set for a single call, after the user confirmed that write.
+    #[serde(default)]
+    pub write_confirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -30,6 +39,35 @@ pub struct RowQueryOptions {
     pub sort: Option<String>,
     pub skip: Option<i64>,
     pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlowQueryOrder {
+    Total,
+    Mean,
+    Calls,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SlowQueryStatus {
+    Ready,
+    /// The server does not ship the extension.
+    Unavailable,
+    /// `CREATE EXTENSION` has not been run in this database.
+    NotInstalled,
+    /// Installed, but the server was not started with the library loaded.
+    NotLoaded,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlowQueries {
+    pub status: SlowQueryStatus,
+    /// `None` when this user may not see the server's preload setting.
+    pub preloaded: Option<bool>,
+    pub rows: Vec<JsonRow>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +131,10 @@ pub struct TableInfo {
     pub table_type: String,
     pub estimated_rows: Option<i64>,
     pub total_bytes: Option<i64>,
+    /// Scans started on the table since the last statistics reset.
+    pub reads: Option<i64>,
+    /// Rows inserted, updated or deleted since the last statistics reset.
+    pub writes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,6 +166,13 @@ pub struct DeleteCascadeImpact {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BenchmarkNote {
+    pub code: &'static str,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BenchmarkTableResult {
     pub table_name: String,
     pub estimated_rows: Option<i64>,
@@ -134,7 +183,7 @@ pub struct BenchmarkTableResult {
     pub total_ms: f64,
     pub score: i64,
     pub grade: String,
-    pub notes: Vec<String>,
+    pub notes: Vec<BenchmarkNote>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,8 +193,16 @@ pub struct BenchmarkAnalyzeResult {
     pub table_count: i64,
     pub average_score: i64,
     pub slowest_table: Option<String>,
+    /// Typical time of an empty query, already subtracted from the table times.
+    pub latency_ms: f64,
     pub total_ms: f64,
     pub tables: Vec<BenchmarkTableResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BenchmarkProgress {
+    pub done: usize,
+    pub total: usize,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

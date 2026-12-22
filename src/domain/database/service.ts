@@ -1,9 +1,12 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { hydrateConnectionSecrets } from "../connections/repository";
 import type { Connection } from "../connections/types";
+import { authorizeWrite, type WriteAction } from "../connections/writeGuard";
+import type { ActivitySample, SlowQueries, SlowQueryOrder, TableMetrics } from "../metrics/types";
 import { loadSettings } from "../settings/repository";
 import type {
   BenchmarkAnalyzeResult,
+  BenchmarkProgress,
   ClusterPermissionInfo,
   ClusterUserInfo,
   ColumnInfo,
@@ -15,6 +18,7 @@ import type {
   RowQueryOptions,
   SchemaDiagramMetadata,
   SchemaDiagramData,
+  TableDiagnosis,
   TableInfo,
 } from "./types";
 
@@ -38,9 +42,27 @@ async function dbInvoke<T>(command: string, connection: Connection, args: Record
     connection: readyConnection,
     queryTimeoutMs: settings.query.timeoutMs,
     ...args,
+  }).catch((error: unknown) => {
+    // Rust commands reject with plain strings; the UI reads Error.message.
+    throw error instanceof Error ? error : new Error(typeof error === "string" ? error : JSON.stringify(error));
   });
   logSlow(command, started, connection);
   return result;
+}
+
+/** Production connections ask the user first; `detail` is what they review. */
+async function dbWrite<T>(
+  command: string,
+  connection: Connection,
+  args: Record<string, unknown>,
+  action: WriteAction,
+  detail: string,
+) {
+  return dbInvoke<T>(command, await authorizeWrite({ connection, action, detail }), args);
+}
+
+function rowDetail(tableName: string, ...parts: Record<string, unknown>[]) {
+  return [tableName, ...parts.map((part) => JSON.stringify(part, null, 2))].join("\n");
 }
 
 function logSlow(label: string, started: number, connection: Connection) {
@@ -116,12 +138,35 @@ export async function listTableStats(connection: Connection, options: { force?: 
   );
 }
 
+export async function diagnoseTable(connection: Connection, tableName: string) {
+  return dbInvoke<TableDiagnosis | null>("db_diagnose_table", connection, { tableName });
+}
+
+export async function getDatabaseActivity(connection: Connection) {
+  const sample = await dbInvoke<ActivitySample | null>("db_database_activity", connection);
+  if (!sample) throw new Error("The server returned no statistics for this database.");
+  return sample;
+}
+
+export async function listTableMetrics(connection: Connection) {
+  return dbInvoke<TableMetrics[]>("db_table_metrics", connection);
+}
+
+export async function getSlowQueries(connection: Connection, order: SlowQueryOrder) {
+  return dbInvoke<SlowQueries>("db_slow_queries", connection, { order });
+}
+
 export async function getDatabaseSize(connection: Connection) {
   return dbInvoke<number>("db_database_size", connection);
 }
 
-export async function benchmarkAnalyze(connection: Connection) {
-  return dbInvoke<BenchmarkAnalyzeResult>("db_benchmark_analyze", connection);
+export async function benchmarkAnalyze(
+  connection: Connection,
+  onProgress: (progress: BenchmarkProgress) => void
+) {
+  const channel = new Channel<BenchmarkProgress>();
+  channel.onmessage = onProgress;
+  return dbInvoke<BenchmarkAnalyzeResult>("db_benchmark_analyze", connection, { onProgress: channel });
 }
 
 export async function listClusterUsers(connection: Connection) {
@@ -218,7 +263,7 @@ export async function listDeleteCascadeImpacts(connection: Connection, tableName
 }
 
 export async function executeSql(connection: Connection, query: string) {
-  const executedQuery = await dbInvoke<string>("db_execute_sql", connection, { query });
+  const executedQuery = await dbWrite<string>("db_execute_sql", connection, { query }, "sql", query);
   return { query: executedQuery };
 }
 
@@ -240,7 +285,7 @@ export async function insertRow(
   tableName: string,
   data: Record<string, unknown>
 ) {
-  const query = await dbInvoke<string>("db_insert_row", connection, { tableName, data });
+  const query = await dbWrite<string>("db_insert_row", connection, { tableName, data }, "insert", rowDetail(tableName, data));
   return { query };
 }
 
@@ -250,7 +295,13 @@ export async function updateRow(
   original: Record<string, unknown>,
   next: Record<string, unknown>
 ) {
-  const query = await dbInvoke<string>("db_update_row", connection, { tableName, original, next });
+  const query = await dbWrite<string>(
+    "db_update_row",
+    connection,
+    { tableName, original, next },
+    "update",
+    rowDetail(tableName, original, next),
+  );
   return { query };
 }
 
@@ -259,16 +310,16 @@ export async function deleteRow(
   tableName: string,
   row: Record<string, unknown>
 ) {
-  const query = await dbInvoke<string>("db_delete_row", connection, { tableName, row });
+  const query = await dbWrite<string>("db_delete_row", connection, { tableName, row }, "delete", rowDetail(tableName, row));
   return { query };
 }
 
 export async function createTable(connection: Connection, query: string) {
-  await dbInvoke<void>("db_create_table", connection, { query });
+  await dbWrite<void>("db_create_table", connection, { query }, "sql", query);
   clearDatabaseMetadataCache(connection);
 }
 
 export async function createDatabase(connection: Connection, name: string) {
-  await dbInvoke<void>("db_create_database", connection, { name });
+  await dbWrite<void>("db_create_database", connection, { name }, "create_database", name);
   clearDatabaseMetadataCache(connection);
 }

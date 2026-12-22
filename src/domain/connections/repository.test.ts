@@ -23,6 +23,7 @@ vi.mock("@tauri-apps/plugin-store", () => ({
 vi.mock("./secretsRepository", () => ({
   getConnectionPassword: mocks.getConnectionPassword,
   removeConnectionPassword: mocks.removeConnectionPassword,
+  removeProxyPassword: vi.fn(),
   setConnectionPassword: mocks.setConnectionPassword,
 }));
 

@@ -79,11 +79,14 @@ release-notes/v0.1.1-alpha.0.md
 Use `release-notes/TEMPLATE.md` as the base. The release workflow uses the matching file as the GitHub release body.
 If the version-specific file is missing, the workflow falls back to the template, but release commits should include the real notes.
 
-## Fast checks before build
+## How the release runs
 
-The release workflow runs fast validation before building:
+These jobs run at the same time:
 
-- `npm run test:run`
-- `cargo check --manifest-path src-tauri/Cargo.toml`
+- Fast checks: `npm run lint` and `npm run test:run`
+- Windows build (`.msi`, `.exe`)
+- Linux build (`.deb`, `.rpm`, `.AppImage`)
 
-Only after those checks pass does the Windows Tauri build run.
+The release is published only when all of them pass and every installer is present.
+
+GitHub deletes caches that go unused for 7 days, so the first release after a longer pause compiles every dependency again and takes longer.

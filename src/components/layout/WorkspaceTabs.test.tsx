@@ -18,6 +18,23 @@ vi.mock("react-i18next", () => ({
 
 afterEach(cleanup);
 
+describe("WorkspaceTabs table list", () => {
+  it("stays pinned beside open tables and goes back to the list", () => {
+    const onSelect = vi.fn();
+    const tabs = [createWorkspaceTab("users")];
+    const actions = { onSelect, onClose: vi.fn(), onCloseAll: vi.fn(), onCloseOthers: vi.fn(), onCloseToRight: vi.fn() };
+    const { rerender } = render(<WorkspaceTabs tabs={tabs} activeTabId={tabs[0].id} {...actions} />);
+
+    const list = screen.getByRole("tab", { name: "table_browser.title" });
+    expect(list).toHaveAttribute("aria-selected", "false");
+    fireEvent.click(list);
+    expect(onSelect).toHaveBeenCalledWith(null);
+
+    rerender(<WorkspaceTabs tabs={[]} activeTabId={null} {...actions} />);
+    expect(screen.getByRole("tab", { name: "table_browser.title" })).toHaveAttribute("aria-selected", "true");
+  });
+});
+
 describe("WorkspaceTabs context menu", () => {
   it("targets the tab that opened the menu", () => {
     const onCloseOthers = vi.fn();
@@ -36,7 +53,7 @@ describe("WorkspaceTabs context menu", () => {
       />,
     );
 
-    fireEvent.contextMenu(screen.getAllByRole("tab")[0]);
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "users" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Close to the right" }));
 
     expect(onCloseToRight).toHaveBeenCalledWith(tabs[0].id);
@@ -58,7 +75,7 @@ describe("WorkspaceTabs context menu", () => {
       />,
     );
 
-    fireEvent.contextMenu(screen.getByRole("tab"));
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "users" }));
 
     expect(screen.getByRole("menuitem", { name: "Close others" })).toBeDisabled();
     expect(screen.getByRole("menuitem", { name: "Close to the right" })).toBeDisabled();

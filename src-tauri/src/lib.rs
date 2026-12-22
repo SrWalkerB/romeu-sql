@@ -1,5 +1,6 @@
 mod db;
 mod mcp;
+mod proxy;
 mod updates;
 
 use tauri::Manager;
@@ -15,6 +16,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(db::DbPoolState::new())
         .manage(mcp::McpState::new())
+        .manage(proxy::ProxyState::default())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -40,6 +42,10 @@ pub fn run() {
             db::commands::db_list_databases,
             db::commands::db_list_tables,
             db::commands::db_list_table_stats,
+            db::commands::db_diagnose_table,
+            db::commands::db_slow_queries,
+            db::commands::db_database_activity,
+            db::commands::db_table_metrics,
             db::commands::db_database_size,
             db::commands::db_benchmark_analyze,
             db::commands::db_list_cluster_users,
@@ -64,6 +70,9 @@ pub fn run() {
             mcp::mcp_stop,
             mcp::mcp_status,
             mcp::mcp_set_connections,
+            proxy::proxy_start,
+            proxy::proxy_stop,
+            proxy::proxy_list,
             updates::download_and_install_update
         ])
         .run(tauri::generate_context!())

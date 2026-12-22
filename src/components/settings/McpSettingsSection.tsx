@@ -8,6 +8,7 @@ import { claudeCodeCommand, codexCommands, generateMcpToken, mcpJsonConfig, mcpU
 import { useMcpRuntime } from "@/domain/mcp/useMcpServer";
 import type { AppSettings, McpAccess } from "@/domain/settings/types";
 import { cn } from "@/lib/utils";
+import { ProductionBadge } from "@/components/ProductionBadge";
 import { NumberInput, SettingRow, SettingToggle } from "./SettingControls";
 
 type SetupTab = "claude" | "codex" | "json";
@@ -121,12 +122,16 @@ export function McpSettingsSection({ settings, onChange }: McpSettingsSectionPro
         ) : (
           <div className="max-w-3xl divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
             {connections.map((connection) => {
-              const access = (settings.permissions[connection.id] as McpAccess | undefined) ?? ("off" as AccessChoice);
+              const saved = (settings.permissions[connection.id] as McpAccess | undefined) ?? "off";
+              const access: AccessChoice = saved === "write" && connection.production ? "read" : saved;
               const missingPassword = access !== "off" && skipped.includes(connection.name);
               return (
                 <div key={connection.id} className="flex items-center gap-4 px-3.5 py-2.5">
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-[12.5px] font-medium">{connection.name}</p>
+                    <p className="flex items-center gap-2 text-[12.5px] font-medium">
+                      <span className="truncate">{connection.name}</span>
+                      {connection.production && <ProductionBadge />}
+                    </p>
                     <p className="truncate font-mono text-[11px] text-muted-foreground">
                       {connection.type} · {connection.database}
                     </p>
@@ -150,9 +155,11 @@ export function McpSettingsSection({ settings, onChange }: McpSettingsSectionPro
                           type="button"
                           role="radio"
                           aria-checked={selected}
+                          disabled={choice === "write" && connection.production}
+                          title={choice === "write" && connection.production ? t("production.mcp_read_only") : undefined}
                           onClick={() => setAccess(connection.id, choice)}
                           className={cn(
-                            "flex h-7 items-center gap-1 rounded px-2.5 text-[11.5px] font-medium transition-colors",
+                            "flex h-7 items-center gap-1 rounded px-2.5 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40",
                             !selected && "text-muted-foreground hover:text-foreground",
                             selected && choice === "off" && "bg-card text-foreground shadow-sm dark:bg-white/10",
                             selected && choice === "read" && "bg-primary text-primary-foreground shadow-sm",

@@ -1,8 +1,11 @@
 import type { RowQueryOptions } from "@/domain/database/types";
 
+/** Active tab id of the pinned metrics tab; `null` is the pinned table list. */
+export const METRICS_TAB_ID = "metrics";
+
 export type WorkspaceTabType = "table";
 export type DataViewMode = "list" | "json" | "table";
-export type DataTab = "rows" | "query" | "schema" | "indexes";
+export type DataTab = "rows" | "query" | "schema" | "indexes" | "diagnosis";
 export type ConsoleTab = "editor" | "history";
 export type WorkspaceOperation =
   | "execute"

@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import type { Connection } from "../lib/useConnections";
 import { listDatabases, listTables } from "@/domain/database/service";
-import { 
+import { Cable, 
   ChevronRight, 
   Pencil, 
   Trash2, 
@@ -13,14 +13,18 @@ import {
   Shield,
   MoreHorizontal,
   Copy,
-  Eye
+  Eye,
+  Search
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { motion, AnimatePresence } from "framer-motion";
 import type { DbEngine } from "@/domain/connections/types";
 import { useTranslation } from "react-i18next";
 import type { TableInfo } from "@/domain/database/types";
 import { toast } from "@/components/ui/toast";
+import { useProxies } from "@/domain/proxy/useProxies";
+import { ProductionBadge } from "./ProductionBadge";
 import { hydrateConnectionSecrets, getConnectionString } from "@/domain/connections/repository";
 import {
   DropdownMenu,
@@ -48,6 +52,7 @@ function DatabaseItem({ conn, dbName, isCurrentDb, onSelect, onCreateAction, onS
   const { t } = useTranslation();
   const [isExpanded, setIsExpanded] = useState(false);
   const [tables, setTables] = useState<TableInfo[]>([]);
+  const [tableSearch, setTableSearch] = useState("");
   const [loading, setLoading] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; tableName: string } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
@@ -75,6 +80,12 @@ function DatabaseItem({ conn, dbName, isCurrentDb, onSelect, onCreateAction, onS
     if (!term) return tables;
     return tables.filter((table) => table.name.toLowerCase().includes(term));
   }, [search, tables]);
+
+  const visibleTables = useMemo(() => {
+    const term = tableSearch.trim().toLowerCase();
+    if (!term) return filteredTables;
+    return filteredTables.filter((table) => table.name.toLowerCase().includes(term));
+  }, [tableSearch, filteredTables]);
 
   const isVisible = useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -140,11 +151,8 @@ function DatabaseItem({ conn, dbName, isCurrentDb, onSelect, onCreateAction, onS
         className={`group/db-item flex items-center justify-between gap-2 rounded-md px-2 py-1 cursor-pointer group/item transition-colors hover:bg-foreground/[0.045] ${isCurrentDb ? 'bg-primary/[0.08] text-primary' : 'text-muted-foreground'}`}
         onClick={(e) => {
           e.stopPropagation();
-          setIsExpanded((expanded) => {
-            const next = !expanded;
-            if (next) onSelect({ ...conn, database: dbName });
-            return next;
-          });
+          if (!isExpanded) onSelect({ ...conn, database: dbName });
+          setIsExpanded(!isExpanded);
         }}
       >
         <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -186,13 +194,28 @@ function DatabaseItem({ conn, dbName, isCurrentDb, onSelect, onCreateAction, onS
             exit={{ height: 0, opacity: 0 }}
             className="ml-[15px] mt-0.5 flex flex-col gap-px overflow-hidden border-l border-border pl-1.5"
           >
+            {tables.length > 0 && (
+              <div className="relative p-0.5">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={tableSearch}
+                  onChange={(event) => setTableSearch(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") setTableSearch("");
+                  }}
+                  placeholder={t("shell.search_tables")}
+                  aria-label={t("shell.search_tables")}
+                  className="h-7 rounded-md border-border bg-card pl-7 text-[12px]"
+                />
+              </div>
+            )}
             {loading ? (
               <div className="flex items-center gap-2 px-3 py-1 text-[11px] text-muted-foreground">
                 <RefreshCw size={10} className="animate-spin" />
                 <span>{t("shell.loading")}</span>
               </div>
-            ) : filteredTables.length > 0 ? (
-              filteredTables.map(table => (
+            ) : visibleTables.length > 0 ? (
+              visibleTables.map(table => (
                 <div 
                   key={table.name}
                   className={`flex items-center gap-2 rounded-md px-2 py-1 cursor-pointer group/table transition-colors hover:bg-foreground/[0.045] ${activeTable === table.name && isCurrentDb ? 'bg-primary/[0.08] text-primary' : ''}`}
@@ -222,7 +245,7 @@ function DatabaseItem({ conn, dbName, isCurrentDb, onSelect, onCreateAction, onS
                 </div>
               ))
             ) : (
-              <span className="px-3 py-1 text-[11px] text-muted-foreground">{t("shell.no_tables")}</span>
+              <span className="px-3 py-1 text-[11px] text-muted-foreground">{t(tables.length > 0 ? "table_browser.no_matching_tables" : "shell.no_tables")}</span>
             )}
           </motion.div>
         )}
@@ -295,6 +318,8 @@ export function SidebarConnection({
   search
 }: Props) {
   const { t } = useTranslation();
+  const proxies = useProxies();
+  const proxy = proxies.find((item) => item.connectionId === conn.id);
   const [isExpanded, setIsExpanded] = useState(false);
   const [databases, setDatabases] = useState<string[]>(() => uniqueDatabases([conn.database]));
   const [loading, setLoading] = useState(false);
@@ -381,6 +406,12 @@ export function SidebarConnection({
             <span className={`truncate text-[12px] font-medium transition-colors ${isActive ? 'text-foreground' : 'text-muted-foreground group-hover:text-foreground'}`}>
               {conn.name}
             </span>
+            {conn.production && <ProductionBadge compact />}
+            {proxy && (
+              <span title={t("proxy.sidebar_running", { port: proxy.port })} className="shrink-0 text-primary">
+                <Cable size={12} />
+              </span>
+            )}
           </div>
         </div>
 

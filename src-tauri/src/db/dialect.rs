@@ -1,4 +1,4 @@
-use super::types::{ConnectionInput, DbEngine, RowQueryOptions};
+use super::types::{ConnectionInput, DbEngine, RowQueryOptions, SlowQueryOrder};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -309,11 +309,46 @@ fn build_delete(
     )
 }
 
+/// The driver has no `allow` and would treat it as plain text, so it becomes `prefer`.
+fn tls_parameters(connection: &ConnectionInput) -> Result<String, String> {
+    let mode = match connection.ssl_mode.as_deref().unwrap_or("prefer") {
+        "" | "allow" | "prefer" => "prefer",
+        mode @ ("disable" | "require" | "verify-ca" | "verify-full") => mode,
+        other => return Err(format!("Unknown SSL mode: {other}")),
+    };
+    let certificate = connection
+        .ssl_root_cert
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty() && mode.starts_with("verify"))
+        .map(|path| urlencoding::encode(path).into_owned());
+    let (mode_key, mode, certificate_key) = match connection.engine {
+        DbEngine::Postgres => ("sslmode", mode, "sslrootcert"),
+        DbEngine::Mysql => (
+            "ssl-mode",
+            match mode {
+                "disable" => "DISABLED",
+                "require" => "REQUIRED",
+                "verify-ca" => "VERIFY_CA",
+                "verify-full" => "VERIFY_IDENTITY",
+                _ => "PREFERRED",
+            },
+            "ssl-ca",
+        ),
+        DbEngine::Sqlite | DbEngine::Sqlserver => return Ok(String::new()),
+    };
+    Ok(match certificate {
+        Some(path) => format!("?{mode_key}={mode}&{certificate_key}={path}"),
+        None => format!("?{mode_key}={mode}"),
+    })
+}
+
 pub fn connection_string(connection: &ConnectionInput) -> Result<String, String> {
     let password = connection.password.clone().unwrap_or_default();
+    let tls = tls_parameters(connection)?;
     Ok(match connection.engine {
         DbEngine::Postgres => format!(
-            "postgres://{}:{}@{}:{}/{}",
+            "postgres://{}:{}@{}:{}/{}{tls}",
             urlencoding::encode(&connection.username),
             urlencoding::encode(&password),
             connection.host,
@@ -321,7 +356,7 @@ pub fn connection_string(connection: &ConnectionInput) -> Result<String, String>
             urlencoding::encode(&connection.database)
         ),
         DbEngine::Mysql => format!(
-            "mysql://{}:{}@{}:{}/{}",
+            "mysql://{}:{}@{}:{}/{}{tls}",
             urlencoding::encode(&connection.username),
             urlencoding::encode(&password),
             connection.host,
@@ -441,12 +476,95 @@ pub fn list_delete_cascade_impacts(connection: &ConnectionInput, table_name: &st
     }
 }
 
+const METRICS_UNSUPPORTED: &str = "Metrics are only available for PostgreSQL.";
+
+/// An empty query. Each `probe` gives different SQL, so it is prepared from
+/// scratch and costs the same round trips as a table query.
+pub fn latency_probe(probe: usize) -> String {
+    format!("SELECT {probe} as probe")
+}
+
 pub fn list_table_stats(connection: &ConnectionInput) -> String {
     match connection.engine {
-        DbEngine::Postgres => "SELECT c.relname as name, CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' ELSE 'table' END as type, COALESCE(s.n_live_tup, c.reltuples)::bigint as \"estimatedRows\", pg_total_relation_size(c.oid) as \"totalBytes\" FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v', 'm') ORDER BY c.relname ASC".into(),
+        DbEngine::Postgres => "SELECT c.relname as name, CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' ELSE 'table' END as type, COALESCE(NULLIF(s.n_live_tup, 0), GREATEST(c.reltuples, 0))::bigint as \"estimatedRows\", pg_total_relation_size(c.oid) as \"totalBytes\", s.seq_scan + COALESCE(s.idx_scan, 0) as reads, s.n_tup_ins + s.n_tup_upd + s.n_tup_del as writes FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v', 'm') ORDER BY c.relname ASC".into(),
         DbEngine::Mysql => "SELECT table_name as name, table_type as type, table_rows as estimatedRows, data_length + index_length as totalBytes FROM information_schema.tables WHERE table_schema = DATABASE() ORDER BY table_name ASC".into(),
         DbEngine::Sqlite => "SELECT name, type, NULL as estimatedRows, NULL as totalBytes FROM sqlite_master WHERE type IN ('table', 'view') ORDER BY name ASC".into(),
         DbEngine::Sqlserver => "SELECT t.name, 'table' as type, SUM(p.rows) as estimatedRows, SUM(a.total_pages) * 8192 as totalBytes FROM sys.tables t JOIN sys.indexes i ON t.object_id = i.object_id JOIN sys.partitions p ON i.object_id = p.object_id AND i.index_id = p.index_id JOIN sys.allocation_units a ON p.partition_id = a.container_id GROUP BY t.name ORDER BY t.name ASC".into(),
+    }
+}
+
+pub fn list_index_counts(connection: &ConnectionInput) -> String {
+    match connection.engine {
+        DbEngine::Postgres => "SELECT tablename as \"tableName\", COUNT(*) as \"indexCount\" FROM pg_indexes WHERE schemaname = 'public' GROUP BY tablename".into(),
+        DbEngine::Mysql => "SELECT TABLE_NAME as tableName, COUNT(DISTINCT INDEX_NAME) as indexCount FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() GROUP BY TABLE_NAME".into(),
+        DbEngine::Sqlite => "SELECT m.name as tableName, COUNT(*) as indexCount FROM sqlite_master m, pragma_index_list(m.name) i WHERE m.type = 'table' GROUP BY m.name".into(),
+        DbEngine::Sqlserver => "SELECT t.name as tableName, COUNT(*) as indexCount FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE i.name IS NOT NULL GROUP BY t.name".into(),
+    }
+}
+
+/// Counts at most `max_rows` rows, so the cost stays bounded on huge tables.
+pub fn bounded_scan(connection: &ConnectionInput, table_name: &str, max_rows: i64) -> String {
+    let table = quote_qualified(table_name, quote_for(connection.engine));
+    match connection.engine {
+        DbEngine::Sqlserver => format!(
+            "SELECT COUNT(*) as count FROM (SELECT TOP {max_rows} 1 as one FROM {table}) as scanned"
+        ),
+        _ => format!(
+            "SELECT COUNT(*) as count FROM (SELECT 1 as one FROM {table} LIMIT {max_rows}) as scanned"
+        ),
+    }
+}
+
+/// One sample of the server's running counters. The UI turns consecutive samples into rates.
+/// Connection counts cover the whole server because `max_connections` does too.
+pub fn database_activity(connection: &ConnectionInput) -> Result<String, String> {
+    match connection.engine {
+        DbEngine::Postgres => Ok(r#"SELECT (extract(epoch FROM clock_timestamp()) * 1000)::float8 as "at", d.xact_commit + d.xact_rollback as "transactions", d.tup_returned as "rowsRead", d.tup_inserted + d.tup_updated + d.tup_deleted as "rowsWritten", d.blks_hit as "blocksHit", d.blks_read as "blocksRead", current_setting('max_connections')::int as "maxConnections", a.* FROM pg_stat_database d CROSS JOIN (SELECT COUNT(*) FILTER (WHERE state IN ('active', 'fastpath function call') AND wait_event_type IS DISTINCT FROM 'Lock') as "active", COUNT(*) FILTER (WHERE state IN ('active', 'fastpath function call') AND wait_event_type = 'Lock') as "blocked", COUNT(*) FILTER (WHERE state LIKE 'idle in transaction%') as "inTransaction", COUNT(*) FILTER (WHERE state = 'idle') as "idle", COUNT(*) FILTER (WHERE state IS NULL OR state = 'disabled') as "unknown" FROM pg_stat_activity WHERE datid IS NOT NULL AND COALESCE(backend_type, 'client backend') = 'client backend') a WHERE d.datname = current_database()"#.into()),
+        _ => Err(METRICS_UNSUPPORTED.into()),
+    }
+}
+
+pub fn table_metrics(connection: &ConnectionInput) -> Result<String, String> {
+    match connection.engine {
+        DbEngine::Postgres => Ok(r#"SELECT c.relname as "name", s.n_dead_tup as "deadRows", s.seq_tup_read as "fullScanRows", s.seq_scan + COALESCE(s.idx_scan, 0) as "reads", s.n_tup_ins + s.n_tup_upd + s.n_tup_del as "writes", pg_table_size(c.oid) as "tableBytes", pg_indexes_size(c.oid) as "indexBytes" FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_stat_user_tables s ON s.relid = c.oid WHERE n.nspname = 'public' ORDER BY c.relname"#.into()),
+        _ => Err(METRICS_UNSUPPORTED.into()),
+    }
+}
+
+/// Finds out whether `pg_stat_statements` can be read, without needing any privilege.
+pub fn slow_query_support(connection: &ConnectionInput) -> Result<String, String> {
+    match connection.engine {
+        DbEngine::Postgres => Ok(r#"SELECT n.nspname as "schema", EXISTS (SELECT 1 FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid WHERE c.relname = 'pg_stat_statements' AND c.relnamespace = e.extnamespace AND a.attname = 'total_exec_time') as "hasExecTime", EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_stat_statements') as "available", (SELECT setting FROM pg_settings WHERE name = 'shared_preload_libraries') as "preload" FROM (SELECT 1) one LEFT JOIN pg_extension e ON e.extname = 'pg_stat_statements' LEFT JOIN pg_namespace n ON n.oid = e.extnamespace"#.into()),
+        _ => Err(METRICS_UNSUPPORTED.into()),
+    }
+}
+
+/// `has_exec_time` is false for extension versions older than 1.8, which used other names.
+pub fn slow_queries(schema: &str, has_exec_time: bool, order: SlowQueryOrder) -> String {
+    let (total, mean) = if has_exec_time {
+        ("s.total_exec_time", "s.mean_exec_time")
+    } else {
+        ("s.total_time", "s.mean_time")
+    };
+    let order = match order {
+        SlowQueryOrder::Total => total,
+        SlowQueryOrder::Mean => mean,
+        SlowQueryOrder::Calls => "s.calls",
+    };
+    format!(
+        r#"SELECT left(s.query, 4000) as "query", s.calls as "calls", {total} as "totalMs", {mean} as "meanMs", s.rows as "rows", (100.0 * s.shared_blks_hit / NULLIF(s.shared_blks_hit + s.shared_blks_read, 0))::float8 as "cachePercent", 100.0 * {total} / NULLIF(SUM({total}) OVER (), 0) as "share" FROM {}.pg_stat_statements s WHERE s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) ORDER BY {order} DESC LIMIT 20"#,
+        quote_double(schema)
+    )
+}
+
+/// Reads only statistics the server already keeps, so it is cheap on any table size.
+pub fn diagnose_table(connection: &ConnectionInput, table_name: &str) -> Result<String, String> {
+    match connection.engine {
+        DbEngine::Postgres => Ok(format!(
+            r#"SELECT COALESCE(NULLIF(s.n_live_tup, 0), GREATEST(c.reltuples, 0))::bigint as "liveRows", c.reltuples < 0 as "neverAnalyzed", s.n_dead_tup as "deadRows", s.seq_scan as "seqScans", s.seq_tup_read as "seqRowsRead", COALESCE(s.idx_scan, 0) as "indexScans", s.n_mod_since_analyze as "changesSinceAnalyze", GREATEST(s.last_vacuum, s.last_autovacuum) as "lastVacuum", GREATEST(s.last_analyze, s.last_autoanalyze) as "lastAnalyze", pg_table_size(c.oid) as "tableBytes", pg_indexes_size(c.oid) as "indexBytes", (SELECT COUNT(*) FROM pg_index x WHERE x.indrelid = c.oid) as "indexCount", COALESCE(io.heap_blks_read, 0) as "blocksRead", COALESCE(io.heap_blks_hit, 0) as "blocksHit", (SELECT d.stats_reset FROM pg_stat_database d WHERE d.datname = current_database()) as "statsReset", format('VACUUM (ANALYZE) %I.%I', n.nspname, c.relname) as "vacuumSql", format('ANALYZE %I.%I', n.nspname, c.relname) as "analyzeSql", COALESCE((SELECT jsonb_agg(jsonb_build_object('name', i.relname, 'bytes', pg_relation_size(i.oid)) ORDER BY pg_relation_size(i.oid) DESC) FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_stat_user_indexes si ON si.indexrelid = x.indexrelid WHERE x.indrelid = c.oid AND si.idx_scan = 0 AND NOT x.indisunique AND NOT x.indisexclusion), '[]'::jsonb) as "unusedIndexes", COALESCE((SELECT jsonb_agg(jsonb_build_object('columns', cols.names, 'sql', format('CREATE INDEX CONCURRENTLY ON %I.%I (%s)', n.nspname, c.relname, cols.quoted)) ORDER BY fk.conname) FROM pg_constraint fk CROSS JOIN LATERAL (SELECT string_agg(a.attname, ', ' ORDER BY k.ord) as names, string_agg(quote_ident(a.attname), ', ' ORDER BY k.ord) as quoted FROM unnest(fk.conkey) WITH ORDINALITY AS k(attnum, ord) JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum) cols WHERE fk.conrelid = c.oid AND fk.contype = 'f' AND NOT EXISTS (SELECT 1 FROM pg_index x WHERE x.indrelid = c.oid AND x.indisvalid AND x.indpred IS NULL AND (x.indkey::int2[])[0:cardinality(fk.conkey) - 1] @> fk.conkey)), '[]'::jsonb) as "unindexedForeignKeys" FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_stat_user_tables s ON s.relid = c.oid LEFT JOIN pg_statio_user_tables io ON io.relid = c.oid WHERE n.nspname = 'public' AND c.relname = '{}'"#,
+            table_name.replace('\'', "''")
+        )),
+        _ => Err("Table diagnosis is only available for PostgreSQL.".into()),
     }
 }
 
@@ -654,6 +772,10 @@ mod tests {
             database: "postgres".into(),
             username: "postgres".into(),
             password: Some("postgres".into()),
+            ssl_mode: None,
+            ssl_root_cert: None,
+            production: false,
+            write_confirmed: false,
         }
     }
 
@@ -669,8 +791,76 @@ mod tests {
 
         assert_eq!(
             value,
-            "postgres://user%40example.com:p%40ss%20word@localhost:5432/postgres"
+            "postgres://user%40example.com:p%40ss%20word@localhost:5432/postgres?sslmode=prefer"
         );
+    }
+
+    #[test]
+    fn connection_string_carries_the_chosen_ssl_mode() {
+        let with_mode = |engine, mode: Option<&str>| {
+            connection_string(&ConnectionInput {
+                engine,
+                ssl_mode: mode.map(Into::into),
+                ssl_root_cert: Some("C:/certs/my ca.pem".into()),
+                ..postgres_connection()
+            })
+        };
+        let ends_with = |engine, mode, suffix: &str| {
+            let url = with_mode(engine, mode).unwrap();
+            assert!(url.ends_with(suffix), "{url}");
+        };
+        ends_with(DbEngine::Postgres, None, "?sslmode=prefer");
+        ends_with(DbEngine::Postgres, Some("allow"), "?sslmode=prefer");
+        ends_with(DbEngine::Postgres, Some("disable"), "?sslmode=disable");
+        ends_with(DbEngine::Postgres, Some("require"), "?sslmode=require");
+        ends_with(
+            DbEngine::Postgres,
+            Some("verify-full"),
+            "?sslmode=verify-full&sslrootcert=C%3A%2Fcerts%2Fmy%20ca.pem",
+        );
+        ends_with(
+            DbEngine::Mysql,
+            Some("verify-full"),
+            "?ssl-mode=VERIFY_IDENTITY&ssl-ca=C%3A%2Fcerts%2Fmy%20ca.pem",
+        );
+        assert!(with_mode(DbEngine::Postgres, Some("nonsense")).is_err());
+    }
+
+    #[test]
+    fn slow_queries_follow_the_extension_version_and_order() {
+        let recent = slow_queries("pub\"lic", true, SlowQueryOrder::Mean);
+        assert!(recent.contains("ORDER BY s.mean_exec_time DESC"));
+        assert!(!recent.contains("pub\"lic"));
+        let old = slow_queries("public", false, SlowQueryOrder::Total);
+        assert!(old.contains("ORDER BY s.total_time DESC"));
+        assert!(!old.contains("exec_time"));
+    }
+
+    #[test]
+    fn metrics_require_postgres() {
+        let connection = postgres_connection();
+        assert!(database_activity(&connection).is_ok());
+        assert!(table_metrics(&connection).is_ok());
+
+        let mysql = ConnectionInput {
+            engine: DbEngine::Mysql,
+            ..connection
+        };
+        assert!(database_activity(&mysql).is_err());
+        assert!(table_metrics(&mysql).is_err());
+    }
+
+    #[test]
+    fn diagnosis_escapes_the_table_name_and_requires_postgres() {
+        let connection = postgres_connection();
+        let sql = diagnose_table(&connection, "it's").expect("sql");
+        assert!(sql.ends_with("c.relname = 'it''s'"));
+
+        let sqlite = ConnectionInput {
+            engine: DbEngine::Sqlite,
+            ..connection
+        };
+        assert!(diagnose_table(&sqlite, "users").is_err());
     }
 
     #[test]

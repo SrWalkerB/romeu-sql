@@ -1,7 +1,11 @@
 import { Database, LogOut, Network, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import { ProductionBadge } from "@/components/ProductionBadge";
+import { LocalProxyButton } from "./LocalProxyButton";
+import { formatBytes } from "@/lib/format";
 import type { Connection } from "@/lib/useConnections";
+import { cn } from "@/lib/utils";
 
 interface ExplorerHeaderProps {
   connection: Connection;
@@ -13,19 +17,6 @@ interface ExplorerHeaderProps {
   diagramOpen: boolean;
   onToggleDiagram: () => void;
   onDisconnect: () => void;
-}
-
-function formatDatabaseSize(bytes: number) {
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let unit = 0;
-
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-
-  return `${value.toFixed(value >= 10 || unit === 0 ? 0 : 1)} ${units[unit]}`;
 }
 
 export function ExplorerHeader({
@@ -41,7 +32,7 @@ export function ExplorerHeader({
 }: ExplorerHeaderProps) {
   const { t } = useTranslation();
   return (
-    <header className="border-b border-border bg-background">
+    <header className={cn("border-b border-border bg-background", connection.production && "border-t-2 border-t-destructive")}>
       <div className="flex h-14 items-center justify-between gap-4 px-5">
         <div className="flex min-w-0 items-center gap-3">
           <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
@@ -57,6 +48,7 @@ export function ExplorerHeader({
               <span className="rounded bg-muted px-1.5 py-px text-[10.5px] font-medium uppercase tracking-wide text-muted-foreground">
                 {connection.type}
               </span>
+              {connection.production && <ProductionBadge />}
             </div>
           </div>
         </div>
@@ -71,7 +63,7 @@ export function ExplorerHeader({
             {databaseSizeBytes !== null && (
               <div className="flex items-center gap-1.5 px-2.5 text-muted-foreground">
                 <span>{t("table_browser.size")}</span>
-                <strong className="font-semibold tabular-nums text-foreground">{formatDatabaseSize(databaseSizeBytes)}</strong>
+                <strong className="font-semibold tabular-nums text-foreground">{formatBytes(databaseSizeBytes)}</strong>
               </div>
             )}
           </div>
@@ -86,6 +78,8 @@ export function ExplorerHeader({
             <Network size={14} />
             {t("explorer.diagram")}
           </Button>
+
+          {connection.type === "postgres" && <LocalProxyButton key={connection.id} connection={connection} />}
 
           <Button
             variant="ghost"

@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { Table2, X } from "lucide-react";
+import { ChartNoAxesCombined, LayoutList, type LucideIcon, Table2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
-import type { WorkspaceTab } from "@/domain/workspace/types";
+import { METRICS_TAB_ID, type WorkspaceTab } from "@/domain/workspace/types";
 
 export type { WorkspaceTab } from "@/domain/workspace/types";
 
 interface WorkspaceTabsProps {
   tabs: WorkspaceTab[];
-  activeTabId: string | null;
-  onSelect: (tabId: string) => void;
+  showMetrics?: boolean;
+  /** `null` is the pinned table list; `undefined` highlights no tab. */
+  activeTabId: string | null | undefined;
+  /** `null` selects the pinned table list. */
+  onSelect: (tabId: string | null) => void;
   onClose: (tabId: string) => void;
   onCloseAll: () => void;
   onCloseOthers: (tabId: string) => void;
@@ -18,6 +21,7 @@ interface WorkspaceTabsProps {
 
 export function WorkspaceTabs({
   tabs,
+  showMetrics = false,
   activeTabId,
   onSelect,
   onClose,
@@ -61,11 +65,13 @@ export function WorkspaceTabs({
     });
   };
 
-  if (tabs.length === 0) return null;
-
   return (
     <div aria-label={t("workspace_tabs.open_tables")} role="tablist" className="flex h-10 shrink-0 items-end overflow-x-auto overflow-y-hidden border-b border-border bg-chrome/60 px-1.5 [scrollbar-width:none]">
       <div className="flex h-full min-w-0 flex-1 items-end gap-px">
+        <PinnedTab icon={LayoutList} label={t("table_browser.title")} active={activeTabId === null} onSelect={() => onSelect(null)} />
+        {showMetrics && (
+          <PinnedTab icon={ChartNoAxesCombined} label={t("metrics.title")} active={activeTabId === METRICS_TAB_ID} onSelect={() => onSelect(METRICS_TAB_ID)} />
+        )}
         {tabs.map((tab) => {
           const active = tab.id === activeTabId;
           return (
@@ -148,5 +154,25 @@ export function WorkspaceTabs({
         </div>
       )}
     </div>
+  );
+}
+
+function PinnedTab({ icon: Icon, label, active, onSelect }: { icon: LucideIcon; label: string; active: boolean; onSelect: () => void }) {
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      onClick={onSelect}
+      className={cn(
+        "relative -mb-px flex h-[34px] shrink-0 items-center gap-2 overflow-hidden rounded-t-md border-x border-t border-transparent px-3 text-[12px] font-medium outline-none transition-colors focus-visible:text-foreground",
+        active
+          ? "border-border bg-background text-foreground before:absolute before:inset-x-0 before:top-0 before:h-0.5 before:bg-primary"
+          : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
+      )}
+    >
+      <Icon size={14} className={cn("shrink-0", active && "text-primary")} />
+      {label}
+    </button>
   );
 }

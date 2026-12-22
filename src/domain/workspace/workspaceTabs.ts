@@ -41,7 +41,7 @@ export function closeWorkspaceTabsToRight(
   if (targetIndex < 0) return { tabs, activeTabId };
 
   const remainingTabs = tabs.slice(0, targetIndex + 1);
-  const activeTabWasClosed = activeTabId !== null && !remainingTabs.some((tab) => tab.id === activeTabId);
+  const activeTabWasClosed = tabs.slice(targetIndex + 1).some((tab) => tab.id === activeTabId);
 
   return {
     tabs: remainingTabs,

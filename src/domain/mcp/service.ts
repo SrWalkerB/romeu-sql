@@ -80,6 +80,9 @@ export async function syncMcpConnections(shared: SharedConnection[]): Promise<Mc
       database: connection.database,
       username: connection.username,
       password: connection.password ?? null,
+      sslMode: connection.sslMode,
+      sslRootCert: connection.sslRootCert,
+      production: connection.production ?? false,
     })),
   });
   return { shared: ready.length, skippedWithoutPassword };

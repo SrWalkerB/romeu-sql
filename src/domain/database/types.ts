@@ -42,6 +42,8 @@ export interface TableInfo {
   type: string;
   estimatedRows: number | null;
   totalBytes: number | null;
+  reads: number | null;
+  writes: number | null;
 }
 
 export interface SchemaDiagramTable extends TableInfo {
@@ -58,6 +60,11 @@ export interface SchemaDiagramData {
   relations: SchemaDiagramRelation[];
 }
 
+export interface BenchmarkNote {
+  code: "no_index" | "slow_scan" | "slow_sample" | "scan_failed" | "sample_failed";
+  detail: string | null;
+}
+
 export interface BenchmarkTableResult {
   tableName: string;
   estimatedRows: number | null;
@@ -68,7 +75,35 @@ export interface BenchmarkTableResult {
   totalMs: number;
   score: number;
   grade: string;
-  notes: string[];
+  notes: BenchmarkNote[];
+}
+
+/** Statistics PostgreSQL keeps for one table. Counters restart at `statsReset`. */
+export interface TableDiagnosis {
+  liveRows: number;
+  deadRows: number;
+  neverAnalyzed: boolean;
+  seqScans: number;
+  seqRowsRead: number;
+  indexScans: number;
+  changesSinceAnalyze: number;
+  lastVacuum: string | null;
+  lastAnalyze: string | null;
+  tableBytes: number;
+  indexBytes: number;
+  indexCount: number;
+  blocksRead: number;
+  blocksHit: number;
+  statsReset: string | null;
+  vacuumSql: string;
+  analyzeSql: string;
+  unusedIndexes: Array<{ name: string; bytes: number }>;
+  unindexedForeignKeys: Array<{ columns: string; sql: string }>;
+}
+
+export interface BenchmarkProgress {
+  done: number;
+  total: number;
 }
 
 export interface BenchmarkAnalyzeResult {
@@ -76,6 +111,8 @@ export interface BenchmarkAnalyzeResult {
   tableCount: number;
   averageScore: number;
   slowestTable: string | null;
+  /** Typical time of an empty query, already subtracted from the table times. */
+  latencyMs: number;
   totalMs: number;
   tables: BenchmarkTableResult[];
 }

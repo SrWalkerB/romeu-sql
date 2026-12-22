@@ -9,6 +9,8 @@ import { DeleteConnectionDialog } from "./components/layout/DeleteConnectionDial
 import { SettingsPage } from "./components/settings/SettingsPage";
 import { ToastViewport } from "./components/ui/toast";
 import { WorkspacePanel } from "./components/layout/WorkspacePanel";
+import { stopProxy } from "./domain/proxy/service";
+import { ProductionWriteDialog } from "./components/ProductionWriteDialog";
 import { StartupAnimation } from "./components/StartupAnimation";
 import { clearPasswordMemoryCache } from "./domain/connections/repository";
 import { warmStronghold } from "./domain/connections/secretsRepository";
@@ -66,7 +68,13 @@ function App() {
   const [editingConn, setEditingConn] = useState<Connection | null>(null);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
   const [connToDelete, setConnToDelete] = useState<string | null>(null);
-  const [selectedConn, setSelectedConn] = useState<Connection | null>(null);
+  const [selection, setSelectedConn] = useState<Connection | null>(null);
+  // The selection only decides which connection and database are open. The rest comes from
+  // the saved profile, so edits (such as marking it as production) apply right away.
+  const selectedConn = useMemo(() => {
+    const profile = selection && connections.find((connection) => connection.id === selection.id);
+    return profile ? { ...profile, database: selection.database } : selection;
+  }, [connections, selection]);
   const [foreignKeyNavigation, setForeignKeyNavigation] = useState<ForeignKeyNavigation | null>(null);
   const [search, setSearch] = useState("");
   const [shouldOpenCreateModal, setShouldOpenCreateModal] = useState(false);
@@ -169,7 +177,7 @@ function App() {
     setForeignKeyNavigation(null);
   };
 
-  const selectWorkspaceTab = (tabId: string) => {
+  const selectWorkspaceTab = (tabId: string | null) => {
     setForeignKeyNavigation(null);
     selectWorkspaceTabState(tabId);
   };
@@ -177,6 +185,11 @@ function App() {
   const openForeignKey = (tableName: string, whereClause: string) => {
     openWorkspaceTable(tableName);
     setForeignKeyNavigation({ tableName, whereClause, token: Date.now() });
+  };
+
+  const openTableDiagnosis = (tableName: string) => {
+    setForeignKeyNavigation(null);
+    openWorkspaceTable(tableName, false, "diagnosis");
   };
 
   const openCreateConnection = () => setIsModalOpen(true);
@@ -225,6 +238,7 @@ function App() {
 
   const confirmDeleteConnection = async () => {
     if (!connToDelete) return;
+    await stopProxy(connToDelete).catch((error: unknown) => console.warn("[romeu-sql] could not stop the proxy", error));
     await removeConnection(connToDelete);
     if (selectedConn?.id === connToDelete) {
       selectOverview();
@@ -327,6 +341,7 @@ function App() {
               onCreateConnection={openCreateConnection}
               onDisconnect={() => disconnect()}
               onTableSelected={selectTable}
+              onOpenDiagnosis={openTableDiagnosis}
               foreignKeyNavigation={foreignKeyNavigation}
               onForeignKeyNavigate={openForeignKey}
               onSelectTab={selectWorkspaceTab}
@@ -360,6 +375,7 @@ function App() {
           if (!open) setManagingConn(null);
         }}
       />
+      <ProductionWriteDialog />
       <ToastViewport />
       {showStartupAnimation && <StartupAnimation onComplete={finishStartupAnimation} />}
     </div>

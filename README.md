@@ -141,7 +141,7 @@ The CI workflow runs:
 - TypeScript/Vite production build.
 - Rust formatting.
 - Rust unit tests.
-- Rust `cargo check`.
+- Rust build of the Tauri crate.
 - PostgreSQL-backed integration tests.
 
 Release builds are intentionally gated. They only run from release commits that start with `[RELEASE]` and when the app version differs from the latest GitHub release. See [RELEASE.md](./RELEASE.md).

@@ -4,6 +4,7 @@ import { appDataDir, join } from "@tauri-apps/api/path";
 const STRONGHOLD_FILE = "romeu-secrets-v6.stronghold";
 const STRONGHOLD_CLIENT = "romeu-sql";
 const STORE_KEY_PREFIX = "connection-password:";
+const PROXY_KEY_PREFIX = "proxy-password:";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -107,20 +108,49 @@ export async function benchmarkStronghold(id: string, iterations = 3) {
   return results;
 }
 
-export async function setConnectionPassword(id: string, password: string) {
+export function setConnectionPassword(id: string, password: string) {
+  return writeSecret(`${STORE_KEY_PREFIX}${id}`, password);
+}
+
+/** What other programs send to the local proxy. Unlike the database password, a failed read is an error. */
+export async function getProxyPassword(id: string) {
+  const { store } = await getStore();
+  const value = await store.get(`${PROXY_KEY_PREFIX}${id}`);
+  return value ? decoder.decode(new Uint8Array(value)) : undefined;
+}
+
+export function setProxyPassword(id: string, password: string) {
+  return writeSecret(`${PROXY_KEY_PREFIX}${id}`, password);
+}
+
+async function writeSecret(key: string, secret: string) {
   await enqueueWrite(async () => {
     const storeStarted = performance.now();
     const { stronghold, store } = await getStore();
     logSlow("getStore for write", storeStarted);
 
     const insertStarted = performance.now();
-    await store.insert(`${STORE_KEY_PREFIX}${id}`, Array.from(encoder.encode(password)));
+    await store.insert(key, Array.from(encoder.encode(secret)));
     logSlow("store.insert password", insertStarted);
 
     const saveStarted = performance.now();
     await stronghold.save();
     logSlow("stronghold.save", saveStarted);
   });
+}
+
+export async function removeProxyPassword(id: string) {
+  try {
+    await enqueueWrite(async () => {
+      const { stronghold, store } = await getStore();
+      const key = `${PROXY_KEY_PREFIX}${id}`;
+      if (!(await store.get(key))) return;
+      await store.remove(key);
+      await stronghold.save();
+    });
+  } catch (error) {
+    console.error("[secretsRepository] Failed to remove the proxy password:", error);
+  }
 }
 
 export async function removeConnectionPassword(id: string) {
