@@ -89,4 +89,4 @@ These jobs run at the same time:
 
 The release is published only when all of them pass and every installer is present.
 
-GitHub deletes caches that go unused for 7 days, so the first release after a longer pause compiles every dependency again and takes longer.
+GitHub deletes caches that go unused for 7 days. The `Keep release cache` workflow restores them twice a week so releases stay fast. GitHub pauses scheduled workflows after 60 days without repository activity; enable it again in the Actions tab if that happens.
