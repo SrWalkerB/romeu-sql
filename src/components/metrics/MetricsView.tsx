@@ -15,6 +15,7 @@ import {
 } from "@/domain/metrics/activity";
 import type { ActivitySample, TableMetrics } from "@/domain/metrics/types";
 import { formatBytes } from "@/lib/format";
+import { BlockedProcesses } from "./BlockedProcesses";
 import { MetricsCard } from "./MetricsCard";
 import { RateChart } from "./RateChart";
 import { SlowQueries } from "./SlowQueries";
@@ -116,6 +117,8 @@ export function MetricsView({ connection, databaseSizeBytes, onOpenTable }: Metr
             detail={tableMetrics.data && t("metrics.table_count", { count: tables.length })}
           />
         </dl>
+
+        <BlockedProcesses connection={connection} />
 
         <section className="grid gap-4 lg:grid-cols-3" aria-label={t("metrics.live")}>
           {rates.map(({ field, color, points }) => (

@@ -17,6 +17,25 @@ export interface ActivitySample {
   maxConnections: number;
 }
 
+/** A session that waits for a lock or makes another one wait. */
+export interface BlockedSession {
+  pid: number;
+  blockedBy: number[];
+  user: string | null;
+  application: string | null;
+  client: string | null;
+  backendType: string | null;
+  state: string | null;
+  query: string | null;
+  stateMs: number | null;
+  transactionMs: number | null;
+  /** Null when the session is not waiting. */
+  waitMs: number | null;
+  lockType: string | null;
+  lockMode: string | null;
+  lockTable: string | null;
+}
+
 export type SlowQueryOrder = "total" | "mean" | "calls";
 
 export interface SlowQuery {

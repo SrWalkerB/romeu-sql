@@ -926,6 +926,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn postgres_reports_who_blocks_a_migration_when_enabled() {
+        let Some(connection) = postgres_connection_from_env() else {
+            return;
+        };
+        let state = DbPoolState::new();
+        let DatabasePool::Postgres(pool) = state.get(&connection).await.expect("pool") else {
+            panic!("expected a postgres pool");
+        };
+        let table = format!("romeu_sql_lock_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE TABLE {table} (id INT)"))
+            .execute(&pool)
+            .await
+            .expect("create table");
+
+        let mut holder = pool.begin().await.expect("begin");
+        let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *holder)
+            .await
+            .expect("pid");
+        sqlx::query(&format!("SELECT * FROM {table}"))
+            .execute(&mut *holder)
+            .await
+            .expect("read inside the transaction");
+
+        let migration = tokio::spawn({
+            let pool = pool.clone();
+            let sql = format!("ALTER TABLE {table} ADD COLUMN name TEXT");
+            async move { sqlx::query(&sql).execute(&pool).await }
+        });
+
+        let sql = crate::db::dialect::blocked_sessions(&connection).expect("sql");
+        let mut waiting = None;
+        for _ in 0..50 {
+            let rows = state
+                .select(&connection, &sql)
+                .await
+                .expect("blocked sessions");
+            waiting = rows.iter().find(|row| row["lockTable"] == table).cloned();
+            if waiting.is_some() {
+                assert!(rows
+                    .iter()
+                    .any(|row| row["pid"] == holder_pid && row["state"] == "idle in transaction"));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        holder.rollback().await.expect("rollback");
+        migration.await.expect("join").expect("migration");
+        sqlx::query(&format!("DROP TABLE {table}"))
+            .execute(&pool)
+            .await
+            .expect("drop table");
+
+        let waiting = waiting.expect("the migration should show up as blocked");
+        assert_eq!(waiting["blockedBy"], json!([holder_pid]));
+        assert_eq!(waiting["lockMode"], "AccessExclusiveLock");
+        assert!(waiting["waitMs"].as_f64().is_some());
+    }
+
+    #[tokio::test]
     async fn postgres_reads_cannot_write_through_functions_when_enabled() {
         let Some(connection) = postgres_connection_from_env() else {
             return;

@@ -2,7 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { hydrateConnectionSecrets } from "../connections/repository";
 import type { Connection } from "../connections/types";
 import { authorizeWrite, type WriteAction } from "../connections/writeGuard";
-import type { ActivitySample, SlowQueries, SlowQueryOrder, TableMetrics } from "../metrics/types";
+import type { ActivitySample, BlockedSession, SlowQueries, SlowQueryOrder, TableMetrics } from "../metrics/types";
 import { loadSettings } from "../settings/repository";
 import type {
   BenchmarkAnalyzeResult,
@@ -150,6 +150,10 @@ export async function getDatabaseActivity(connection: Connection) {
 
 export async function listTableMetrics(connection: Connection) {
   return dbInvoke<TableMetrics[]>("db_table_metrics", connection);
+}
+
+export async function listBlockedSessions(connection: Connection) {
+  return dbInvoke<BlockedSession[]>("db_blocked_sessions", connection);
 }
 
 export async function getSlowQueries(connection: Connection, order: SlowQueryOrder) {

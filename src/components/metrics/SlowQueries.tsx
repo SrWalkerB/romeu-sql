@@ -7,11 +7,11 @@ import { Button } from "@/components/ui/button";
 import type { Connection } from "@/domain/connections/types";
 import { getSlowQueries } from "@/domain/database/service";
 import type { SlowQueries as SlowQueriesData, SlowQuery, SlowQueryOrder } from "@/domain/metrics/types";
+import { formatDuration, HIDDEN_QUERY } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { MetricsCard } from "./MetricsCard";
 
 const ORDERS: SlowQueryOrder[] = ["total", "mean", "calls"];
-const HIDDEN_QUERY = "<insufficient privilege>";
 
 export function SlowQueries({ connection }: { connection: Connection }) {
   const { t } = useTranslation();
@@ -143,12 +143,6 @@ function QueryRow({ row }: { row: SlowQuery }) {
   const [expanded, setExpanded] = useState(false);
   const hidden = !row.query || row.query === HIDDEN_QUERY;
   const number = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 1 });
-  const duration = (ms: number) => {
-    if (ms < 1000) return `${number.format(ms)} ms`;
-    if (ms < 60_000) return `${number.format(ms / 1000)} s`;
-    if (ms < 3_600_000) return `${number.format(ms / 60_000)} min`;
-    return `${number.format(ms / 3_600_000)} h`;
-  };
   const numberCell = "px-3 py-2 text-right tabular-nums text-foreground";
 
   return (
@@ -177,8 +171,8 @@ function QueryRow({ row }: { row: SlowQuery }) {
             <span className="w-11 text-right tabular-nums text-muted-foreground">{number.format(row.share ?? 0)}%</span>
           </div>
         </td>
-        <td className={numberCell}>{duration(row.totalMs)}</td>
-        <td className={numberCell}>{duration(row.meanMs)}</td>
+        <td className={numberCell}>{formatDuration(row.totalMs, i18n.language)}</td>
+        <td className={numberCell}>{formatDuration(row.meanMs, i18n.language)}</td>
         <td className={numberCell}>{new Intl.NumberFormat(i18n.language, { notation: "compact", maximumFractionDigits: 1 }).format(row.calls)}</td>
         <td className="px-4 py-2 text-right tabular-nums text-foreground">{row.cachePercent === null ? "–" : `${number.format(row.cachePercent)}%`}</td>
       </tr>

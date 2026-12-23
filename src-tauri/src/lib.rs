@@ -44,6 +44,7 @@ pub fn run() {
             db::commands::db_list_table_stats,
             db::commands::db_diagnose_table,
             db::commands::db_slow_queries,
+            db::commands::db_blocked_sessions,
             db::commands::db_database_activity,
             db::commands::db_table_metrics,
             db::commands::db_database_size,

@@ -177,6 +177,19 @@ pub async fn db_table_metrics(
 }
 
 #[tauri::command]
+pub async fn db_blocked_sessions(
+    state: State<'_, DbPoolState>,
+    connection: ConnectionInput,
+    query_timeout_ms: Option<u64>,
+) -> DbResult<Vec<JsonRow>> {
+    with_query_timeout(query_timeout_ms, async {
+        let sql = dialect::blocked_sessions(&connection)?;
+        state.select(&connection, &sql).await
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn db_slow_queries(
     state: State<'_, DbPoolState>,
     connection: ConnectionInput,

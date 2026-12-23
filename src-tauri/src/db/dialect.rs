@@ -531,6 +531,16 @@ pub fn table_metrics(connection: &ConnectionInput) -> Result<String, String> {
     }
 }
 
+/// Sessions waiting for a lock in this database, plus the ones that make them wait.
+/// Waiters come from `pg_locks` because `pg_stat_activity` hides wait events of other users.
+pub fn blocked_sessions(connection: &ConnectionInput) -> Result<String, String> {
+    match connection.engine {
+        // `waitstart` only exists from PostgreSQL 14 on, so it is read through JSON.
+        DbEngine::Postgres => Ok(r#"WITH waits AS (SELECT DISTINCT ON (l.pid) l.pid, pg_blocking_pids(l.pid) as blockers, l.locktype, l.mode, COALESCE(l.relation, (SELECT h.relation FROM pg_locks h WHERE h.pid = l.pid AND h.locktype = 'tuple' AND h.granted LIMIT 1)) as relation, (to_jsonb(l)->>'waitstart')::timestamptz as since FROM pg_locks l JOIN pg_stat_activity w ON w.pid = l.pid WHERE NOT l.granted AND w.datname = current_database() ORDER BY l.pid), involved AS (SELECT pid FROM waits WHERE cardinality(blockers) > 0 UNION SELECT unnest(blockers) FROM waits) SELECT i.pid as "pid", a.usename as "user", NULLIF(a.application_name, '') as "application", host(a.client_addr) as "client", a.backend_type as "backendType", a.state as "state", left(a.query, 4000) as "query", (extract(epoch FROM clock_timestamp() - a.state_change) * 1000)::float8 as "stateMs", (extract(epoch FROM clock_timestamp() - a.xact_start) * 1000)::float8 as "transactionMs", CASE WHEN w.pid IS NOT NULL THEN (extract(epoch FROM clock_timestamp() - COALESCE(w.since, a.query_start)) * 1000)::float8 END as "waitMs", COALESCE((SELECT jsonb_agg(DISTINCT b.pid) FROM unnest(w.blockers) b(pid)), '[]'::jsonb) as "blockedBy", w.locktype as "lockType", w.mode as "lockMode", w.relation::regclass::text as "lockTable" FROM involved i LEFT JOIN pg_stat_activity a ON a.pid = i.pid LEFT JOIN waits w ON w.pid = i.pid WHERE a.pid IS NOT NULL OR i.pid = 0"#.into()),
+        _ => Err("Blocked sessions are only available for PostgreSQL.".into()),
+    }
+}
+
 /// Finds out whether `pg_stat_statements` can be read, without needing any privilege.
 pub fn slow_query_support(connection: &ConnectionInput) -> Result<String, String> {
     match connection.engine {
@@ -841,6 +851,7 @@ mod tests {
         let connection = postgres_connection();
         assert!(database_activity(&connection).is_ok());
         assert!(table_metrics(&connection).is_ok());
+        assert!(blocked_sessions(&connection).is_ok());
 
         let mysql = ConnectionInput {
             engine: DbEngine::Mysql,
@@ -848,6 +859,7 @@ mod tests {
         };
         assert!(database_activity(&mysql).is_err());
         assert!(table_metrics(&mysql).is_err());
+        assert!(blocked_sessions(&mysql).is_err());
     }
 
     #[test]
